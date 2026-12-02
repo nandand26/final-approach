@@ -16,3 +16,5 @@ certifi>=2024.0.0
 airportsdata>=2024.1.0
 mem0ai==2.1.0
 pypdf==7.1.1
+pytest==9.2.0
+google-genai==2.16.0
