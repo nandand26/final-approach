@@ -70,6 +70,20 @@ def _entry_problems(entry: dict[str, Any], required: tuple[str, ...], data_raw: 
     if layer is not None and layer not in config.ALLOWED_TEXT_LAYERS:
         problems.append(f"{name}: text_layer '{layer}' not in {config.ALLOWED_TEXT_LAYERS}")
 
+    # 3b) doc_kind must be one of the allowed values (planning | certification).
+    #     Same pattern as text_layer. Only specs entries have doc_kind; for rights it is
+    #     absent (None), so this check is skipped.
+    doc_kind = entry.get("doc_kind")
+    if doc_kind is not None and doc_kind not in config.ALLOWED_DOC_KINDS:
+        problems.append(f"{name}: doc_kind '{doc_kind}' not in {config.ALLOWED_DOC_KINDS}")
+
+    # 3c) issuer must be one of the allowed values (UK CAA | FAA).
+    #     Same pattern as text_layer / doc_kind. Only specs entries have issuer; for rights
+    #     it is absent (None), so this check is skipped.
+    issuer = entry.get("issuer")
+    if issuer is not None and issuer not in config.ALLOWED_ISSUERS:
+        problems.append(f"{name}: issuer '{issuer}' not in {config.ALLOWED_ISSUERS}")
+
     # 4) Dates (downloaded, effective_from, effective_to) must be an int with 8 digits, YYYYMMDD.
     #    This checks the FORMAT only, not that the date is real (20261399 would pass).
     for field in config.DATE_FIELDS:

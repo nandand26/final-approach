@@ -93,3 +93,37 @@ def test_validate_catches_todo_and_missing_file_in_one_error(tmp_path):
     # Both problems are in the same message.
     assert "rights/a.pdf: 'url' is still TODO" in message
     assert "rights/not_there.pdf: manifest entry but no such file" in message
+
+
+def test_specs_entry_without_rights_fields_passes(tmp_path):
+    """A specs entry has its own fields and none of the rights-only ones
+    (jurisdiction, regulator, authority, version, effective_from, effective_to).
+    It must still pass: rights-only rules must not apply to specs.
+    """
+    raw = tmp_path / "raw"
+    (raw / "specs").mkdir(parents=True)
+    (raw / "specs" / "t.pdf").write_bytes(b"%PDF-1.4 stub")
+    specs_entry = {
+        # 8 global fields
+        "file": "specs/t.pdf",
+        "corpus": "specs",
+        "title": "A TCDS",
+        "url": "https://example.org/t.pdf",
+        "downloaded": 20261204,
+        "text_layer": "native",
+        "verified": True,
+        "derived_from": "",
+        # specs fields only: no jurisdiction / effective_from / effective_to
+        "manufacturer": "Boeing",
+        "aircraft_type": "787",
+        "variants": ["787-8", "787-9"],
+        "aircraft_families": ["787"],
+        "doc_revision": "Issue 2",
+        "doc_kind": "certification",
+        "issuer": "UK CAA",
+    }
+    manifest = tmp_path / "sources.yaml"
+    _write_manifest(manifest, [specs_entry])
+    entries = validate("specs", manifest_path=manifest, data_raw=raw)
+    assert len(entries) == 1
+    assert "jurisdiction" not in entries[0] and "effective_from" not in entries[0]

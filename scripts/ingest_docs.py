@@ -57,31 +57,14 @@ from src.rag.manifest import ManifestError, validate  # noqa: E402
 # Needed later to search the store. data/ is gitignored, so this stays local.
 STATE_FILE = config.VECTORSTORE / "file_search_stores.json"
 
-# Manifest fields copied onto each uploaded file as Gemini "custom metadata".
-# They come back with every search result, so answers can cite them and filter on them.
-# Left out:
-#   - corpus, downloaded, derived_from: not useful when answering.
-#   - url: Gemini caps each metadata value at 256 chars and some of our URLs are longer
-#     (the DGCA M-II mirror link is ~270). Every chunk comes back with `file`, so the app
-#     looks the URL up in rag_sources.yaml instead.
-UPLOAD_METADATA_FIELDS = (
-    "file",
-    "title",
-    "jurisdiction",
-    "regulator",
-    "authority",
-    "version",
-    "effective_from",
-    "effective_to",
-    "text_layer",
-    "verified",
-    "notes",
-)
+# Which manifest fields are uploaded as Gemini "custom metadata" is set PER CORPUS in
+# src/rag/config.py (CORPORA[<corpus>]["upload_fields"]), with the reasons for what's left out.
 
 # Limits enforced by Gemini File Search (found by its 400 INVALID_ARGUMENT errors, 2026-12-03).
 # Checked here BEFORE any API call, so --dry-run catches them.
 GEMINI_MAX_TOKENS_PER_CHUNK = 512
 GEMINI_MAX_METADATA_CHARS = 256
+GEMINI_MAX_LIST_VALUES = 10  # "StringList cannot have more than 10 values" (2026-12-04)
 
 # File types Gemini should be told explicitly. Python can't guess ".md" (it returns None).
 MIME_TYPES = {".pdf": "application/pdf", ".md": "text/markdown", ".txt": "text/plain"}
@@ -112,17 +95,22 @@ def _save_state(state: dict[str, str]) -> None:
 def _custom_metadata(entry: dict[str, Any]) -> list[dict[str, Any]]:
     """Turn one manifest entry into Gemini custom metadata: [{"key": ..., "<type>_value": ...}].
 
+    Which fields are sent comes from the entry's corpus: config.CORPORA[corpus]["upload_fields"].
     Numbers (dates) go in numeric_value so they can be filtered with < and >.
     Booleans become "true"/"false" strings (Gemini has no boolean type).
+    Lists (e.g. variants) go in string_list_value as {"values": [...]}, the shape of the
+    SDK's types.CustomMetadata / types.StringList (google-genai 2.16.0).
     Missing or empty fields are skipped (e.g. "notes" exists on only some entries).
 
-    Example: {"jurisdiction": "IN", "effective_from": 20230215, "verified": True} ->
+    Example: {"jurisdiction": "IN", "effective_from": 20230215, "verified": True,
+              "variants": ["787-8", "787-9"]} ->
       [{"key": "jurisdiction", "string_value": "IN"},
        {"key": "effective_from", "numeric_value": 20230215.0},
-       {"key": "verified", "string_value": "true"}]
+       {"key": "verified", "string_value": "true"},
+       {"key": "variants", "string_list_value": {"values": ["787-8", "787-9"]}}]
     """
     items: list[dict[str, Any]] = []
-    for key in UPLOAD_METADATA_FIELDS:
+    for key in config.CORPORA[entry["corpus"]]["upload_fields"]:
         value = entry.get(key)
         if value is None or value == "":  # field absent or empty: send nothing for it
             continue
@@ -130,7 +118,9 @@ def _custom_metadata(entry: dict[str, Any]) -> list[dict[str, Any]]:
             items.append({"key": key, "string_value": "true" if value else "false"})
         elif isinstance(value, (int, float)):  # dates like 20230215
             items.append({"key": key, "numeric_value": float(value)})
-        else:  # everything else (title, url, jurisdiction, ...) as text
+        elif isinstance(value, list):  # e.g. variants: a real list, not the text "['a', 'b']"
+            items.append({"key": key, "string_list_value": {"values": [str(v) for v in value]}})
+        else:  # everything else (title, jurisdiction, ...) as text
             items.append({"key": key, "string_value": str(value)})
     return items
 
@@ -138,7 +128,7 @@ def _custom_metadata(entry: dict[str, Any]) -> list[dict[str, Any]]:
 def _chunking_config(corpus: str) -> dict[str, Any]:
     """Chunk size and overlap from config.py, in the shape Gemini expects.
 
-    Gemini does the actual chunking; we only tell it the sizes (600 / 80 for rights).
+    Gemini does the actual chunking; we only tell it the sizes (512 / 80 for both corpora).
     """
     settings = config.CORPORA[corpus]
     size, overlap = settings["chunk_size_tokens"], settings["overlap_tokens"]
@@ -153,19 +143,29 @@ def _chunking_config(corpus: str) -> dict[str, Any]:
 
 
 def _metadata_problems(entries: list[dict[str, Any]]) -> list[str]:
-    """Metadata values Gemini would reject: text longer than GEMINI_MAX_METADATA_CHARS.
+    """Metadata values Gemini would reject: text longer than GEMINI_MAX_METADATA_CHARS,
+    or a list with more than GEMINI_MAX_LIST_VALUES items.
 
+    For list values, each item is also checked against the character limit.
     Returns one message per problem ([] if all fine), so all can be fixed in one go.
     """
     problems = []
     for entry in entries:
         for item in _custom_metadata(entry):
-            text = item.get("string_value")
-            if text is not None and len(text) > GEMINI_MAX_METADATA_CHARS:
+            texts = [item["string_value"]] if "string_value" in item else []
+            values = item.get("string_list_value", {}).get("values", [])
+            if len(values) > GEMINI_MAX_LIST_VALUES:  # Gemini rejects lists longer than 10
                 problems.append(
-                    f"{entry['file']}: '{item['key']}' is {len(text)} chars "
-                    f"(Gemini max {GEMINI_MAX_METADATA_CHARS})"
+                    f"{entry['file']}: '{item['key']}' is a list of {len(values)} values "
+                    f"(Gemini max {GEMINI_MAX_LIST_VALUES})"
                 )
+            texts += values
+            for text in texts:
+                if len(text) > GEMINI_MAX_METADATA_CHARS:
+                    problems.append(
+                        f"{entry['file']}: '{item['key']}' has a value of {len(text)} chars "
+                        f"(Gemini max {GEMINI_MAX_METADATA_CHARS})"
+                    )
     return problems
 
 
@@ -213,7 +213,10 @@ def dry_run(corpus: str) -> int:
         path = config.DATA_RAW / entry["file"]
         print(f"{entry['file']}  ({path.stat().st_size:,} bytes, mime={MIME_TYPES.get(path.suffix.lower())})")
         for item in _custom_metadata(entry):
-            value = item.get("string_value", item.get("numeric_value"))
+            if "string_list_value" in item:  # lists show as a real list, e.g. ['787-8', '787-9']
+                value = item["string_list_value"]["values"]
+            else:
+                value = item.get("string_value", item.get("numeric_value"))
             print(f"    {item['key']:15} = {value!r}")
     return 0
 
@@ -369,14 +372,24 @@ def ask(corpus: str, question: str, metadata_filter: str | None) -> int:
     grounding = response.candidates[0].grounding_metadata if response.candidates else None
     chunks = (grounding.grounding_chunks or []) if grounding else []
     print(f"Sources: {len(chunks)} retrieved chunk(s)")
+    ask_fields = config.CORPORA[corpus]["ask_fields"]  # e.g. jurisdiction (rights), aircraft_type (specs)
     for i, chunk in enumerate(chunks, start=1):
         ctx = chunk.retrieved_context  # the File Search part of the grounding chunk
         if ctx is None:
             continue
         # Our custom metadata comes back as a list; turn it into a dict for easy lookup.
-        meta = {m.key: (m.string_value or m.numeric_value) for m in (ctx.custom_metadata or [])}
+        # A list value (e.g. variants) comes back in string_list_value.values.
+        meta = {
+            m.key: (
+                m.string_list_value.values
+                if m.string_list_value is not None
+                else (m.string_value or m.numeric_value)
+            )
+            for m in (ctx.custom_metadata or [])
+        }
         text = (ctx.text or "").replace("\n", " ")
-        print(f"  [{i}] {meta.get('file', ctx.title)}  page={ctx.page_number}  jurisdiction={meta.get('jurisdiction')}")
+        extras = "  ".join(f"{f}={meta.get(f)}" for f in ask_fields)
+        print(f"  [{i}] {meta.get('file', ctx.title)}  page={ctx.page_number}  {extras}")
         print(f"      {text[:200]}{' …' if len(text) > 200 else ''}")  # first 200 chars of the chunk
     return 0
 

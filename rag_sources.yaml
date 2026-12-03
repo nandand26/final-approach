@@ -95,3 +95,76 @@ sources:
     text_layer: native
     verified: true
     derived_from: ""
+
+  # ---------------------------------------------------------------------------
+  # specs corpus: Type Certificate Data Sheets (UK CAA / FAA only: cleared for redistribution)
+  # ---------------------------------------------------------------------------
+
+  - file: specs/uk_caa_tcds_a320_family.pdf
+    corpus: specs
+    title: "UK CAA Type-Certificate Data Sheet UK.TC.A.00010 for Airbus A318 - A319 - A320 - A321"
+    manufacturer: Airbus
+    aircraft_type: A318 / A319 / A320 / A321
+    # A320 family: ceo models + neo models (suffix N); A321 also NX / NY. 50 models.
+    # The PDF prints them with spaced dashes ("A320 – 251N"); written here as "A320-251N".
+    variants: [A318-111, A318-112, A318-121, A318-122, A319-111, A319-112, A319-113, A319-114, A319-115, A319-131, A319-132, A319-133, A319-151N, A319-153N, A319-171N, A319-173N, A320-211, A320-212, A320-214, A320-215, A320-216, A320-231, A320-232, A320-233, A320-271N, A320-251N, A320-252N, A320-272N, A320-253N, A320-273N, A321-111, A321-112, A321-131, A321-211, A321-212, A321-213, A321-231, A321-232, A321-271N, A321-251N, A321-253N, A321-272N, A321-252N, A321-251NX, A321-252NX, A321-253NX, A321-271NX, A321-272NX, A321-253NY, A321-271NY]
+    aircraft_families: [A318, A319, A320, A321]  # uploaded (Gemini lists max 10); full variants stay local
+    doc_revision: "Issue 7, 10 November 2026"
+    doc_kind: certification
+    issuer: UK CAA
+    url: https://www.caa.co.uk/Documents/Download/3934/ca692457-336e-4190-840e-cd26cf498935/4023
+    downloaded: 20261204
+    text_layer: native
+    verified: true
+    derived_from: ""
+
+  - file: specs/uk_caa_tcds_737.pdf
+    corpus: specs
+    title: "UK CAA Type-Certificate Data Sheet UK.TC.A.00004 for Boeing 737"
+    manufacturer: Boeing
+    aircraft_type: "737"
+    # 737 Classic + Next Generation + MAX (MAX: 737-8, -9, -8200; no 737-7 / -10 on this TCDS)
+    variants: [737-100, 737-200, 737-200C, 737-300, 737-400, 737-500, 737-600, 737-700, 737-800, 737-800BCF, 737-900, 737-900ER, 737-8, 737-9, 737-8200]
+    aircraft_families: [737 Classic,737 NG,737MAX]  # groups as on the TCDS model list; uploaded
+    doc_revision: "Issue 3, 03 February 2026"
+    doc_kind: certification
+    issuer: UK CAA
+    url: https://www.caa.co.uk/Documents/Download/3934/ca692457-336e-4190-840e-cd26cf498935/3905
+    downloaded: 20261204
+    text_layer: native
+    verified: true
+    derived_from: ""
+
+  - file: specs/uk_caa_tcds_787.pdf
+    corpus: specs
+    title: "UK CAA Type-Certificate Data Sheet UK.TC.A.00128 for Boeing 787"
+    manufacturer: Boeing
+    aircraft_type: "787"
+    # 787-8, 787-9, 787-10 (all three models)
+    variants: [787-8, 787-9, 787-10]
+    aircraft_families: ["787"]  # uploaded
+    doc_revision: "Issue 02, 07 August 2026"
+    doc_kind: certification
+    issuer: UK CAA
+    url: https://www.caa.co.uk/Documents/Download/3934/ca692457-336e-4190-840e-cd26cf498935/3998
+    downloaded: 20261204
+    text_layer: native
+    verified: true
+    derived_from: ""
+
+  - file: specs/uk_caa_tcds_atr42_72.pdf
+    corpus: specs
+    title: "UK CAA Type-Certificate Data Sheet UK.TC.A.00159 for ATR 42 and ATR 72"
+    manufacturer: ATR
+    aircraft_type: ATR 42 / ATR 72
+    # ATR 42 (5 models) + ATR 72 (7 models)
+    variants: [ATR 42-200, ATR 42-300, ATR 42-320, ATR 42-400, ATR 42-500, ATR 72-101, ATR 72-102, ATR 72-201, ATR 72-202, ATR 72-211, ATR 72-212, ATR 72-212A]
+    aircraft_families: [ATR 42, ATR 72]  # uploaded
+    doc_revision: "Issue 1, 18 March 2026"
+    doc_kind: certification
+    issuer: UK CAA
+    url: https://www.caa.co.uk/Documents/Download/3934/ca692457-336e-4190-840e-cd26cf498935/3925
+    downloaded: 20261204
+    text_layer: native
+    verified: true
+    derived_from: ""
