@@ -30,6 +30,8 @@ NODE_DISPLAY_MAP = {
     "opensky": "🛰️ Physical Airspace Radar Engine",
     "flightaware": "🛫 Commercial Flight Engine",
     "tavily": "🔎 Web Research Engine",
+    "rights_rag": "📚 Regulations Library",
+    "specs_rag": "📐 Aircraft Specs Library",
     "clarification_node": "✋ Flight confirmation",
     # Legacy aliases
     "spoke_1_opensky": "🛰️ Physical Airspace Radar Engine",
@@ -46,6 +48,8 @@ _WORKER_TO_FANOUT = {
     "flightaware": "flightaware",
     "noaa": "flightaware",
     "tavily": "tavily",
+    "rights_rag": "rights_rag",
+    "specs_rag": "specs_rag",
     "Spoke_1_OpenSky": "opensky",
     "Spoke_2_LiveOps": "flightaware",
     "Spoke_3_WebSearch": "tavily",
@@ -58,6 +62,8 @@ _VALID_PLAN_WORKERS = {
     "opensky",
     "flightaware",
     "tavily",
+    "rights_rag",
+    "specs_rag",
     "Spoke_1_OpenSky",
     "Spoke_2_LiveOps",
     "Spoke_3_WebSearch",
@@ -68,6 +74,8 @@ _SPOKE_STATION_KEY = {
     "opensky": "opensky",
     "flightaware": "flightaware",
     "tavily": "tavily",
+    "rights_rag": "rights_rag",
+    "specs_rag": "specs_rag",
     "Spoke_1_OpenSky": "opensky",
     "Spoke_2_LiveOps": "flightaware",
     "Spoke_3_WebSearch": "tavily",
@@ -115,10 +123,10 @@ class TurnProgress:
 def _canonical_plan_worker(worker: str) -> str | None:
     """Map any spoke alias to a fan-out id, or None if unknown."""
     mapped = _WORKER_TO_FANOUT.get(str(worker or "").strip())
-    if mapped in {"opensky", "flightaware", "tavily"}:
+    if mapped in {"opensky", "flightaware", "tavily", "rights_rag", "specs_rag"}:
         return mapped
     raw = str(worker or "").strip().lower()
-    if raw in {"opensky", "flightaware", "tavily"}:
+    if raw in {"opensky", "flightaware", "tavily", "rights_rag", "specs_rag"}:
         return raw
     return None
 
@@ -256,7 +264,7 @@ def parse_plan_workers_from_note(note: Any) -> list[str] | None:
 
     if not workers:
         found = re.findall(
-            r"opensky|flightaware|tavily|Spoke_[123]_(?:OpenSky|LiveOps|WebSearch)",
+            r"opensky|flightaware|tavily|rights_rag|specs_rag|Spoke_[123]_(?:OpenSky|LiveOps|WebSearch)",
             raw_list,
         )
         workers = _plan_worker_names(found)
@@ -328,6 +336,8 @@ def _looks_like_api_error(payload: dict[str, Any] | None, note: str = "") -> boo
             "tavily",
             "flightaware",
             "opensky",
+            "rights_rag",
+            "specs_rag",
             "mock_tavily",
             "mock_flightaware",
             "skipped",
@@ -342,7 +352,11 @@ def _looks_like_api_error(payload: dict[str, Any] | None, note: str = "") -> boo
         return True
     if not isinstance(payload, dict):
         return "error" in joined and (
-            "opensky" in joined or "flightaware" in joined or "tavily" in joined
+            "opensky" in joined
+            or "flightaware" in joined
+            or "tavily" in joined
+            or "rights_rag" in joined
+            or "specs_rag" in joined
         )
     return False
 
@@ -702,6 +716,31 @@ def format_spoke3_card(note: str) -> str:
     return "\n\n".join(parts)
 
 
+def format_rag_card(worker: str, payload: dict[str, Any] | None) -> str:
+    """Regulations / Aircraft Specs Library card: the answer and its sources."""
+    payload = payload or {}
+    parts = [f"#### {human_worker_label(worker)}"]
+    if payload.get("error"):
+        parts.append(f"⚠️ **Error:** {payload['error']}")
+    elif not payload.get("found"):
+        parts.append("_Nothing relevant found in the documents._")
+    else:
+        parts.append(str(payload.get("answer") or ""))
+        for cite in payload.get("citations") or []:
+            page = f"page {cite['page']}" if cite.get("page") else None
+            parts.append(
+                "- " + ", ".join(str(x) for x in (cite.get("title"), cite.get("version"), page) if x)
+            )
+    return "\n\n".join(parts)
+
+
+def rag_summary(payload: dict[str, Any] | None) -> str:
+    """One line under the station."""
+    if not (payload or {}).get("found"):
+        return "Nothing relevant found"
+    return f"Answer found, {len(payload.get('citations') or [])} source(s)"
+
+
 def _parse_spoke2_fa(note: str) -> dict[str, Any] | None:
     for blob in _extract_json_blobs(note):
         if isinstance(blob, dict) and (
@@ -945,6 +984,10 @@ def advance_on_node_update(progress: TurnProgress, node_name: str, update: dict[
         _complete_spoke(progress, "tavily", notes)
         return
 
+    if node_name in {"rights_rag", "specs_rag"}:
+        _complete_spoke(progress, node_name, notes)
+        return
+
     if node_name == "clarification_node":
         _log(progress, "Waiting for a flight ident before live tracking.")
         progress.status_line = "Waiting for a flight ident"
@@ -1007,6 +1050,19 @@ def _complete_spoke(progress: TurnProgress, worker: str, notes: list[str]) -> No
         station.detail_md = detail
         station.summary = summary if not warn else _trim(
             str((payload or {}).get("error") or "Web research warning"),
+            100,
+        )
+        station.status = "warn" if warn else "done"
+        _log(
+            progress,
+            f"{station.label}: {'⚠️ ' if warn else ''}{station.summary}",
+        )
+    elif worker in {"rights_rag", "specs_rag"}:
+        payload = _first_dict_blob(joined)
+        warn = _looks_like_api_error(payload, joined)
+        station.detail_md = format_rag_card(worker, payload)
+        station.summary = rag_summary(payload) if not warn else _trim(
+            str((payload or {}).get("error") or "Document search warning"),
             100,
         )
         station.status = "warn" if warn else "done"

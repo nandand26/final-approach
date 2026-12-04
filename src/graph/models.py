@@ -98,7 +98,7 @@ spoke_llm = get_spoke_llm()
 class PlannedStep(BaseModel):
     """One spoke CALL the router scheduled, plus the exact text that call must run."""
 
-    worker: Literal["opensky", "flightaware", "tavily"] = Field(
+    worker: Literal["opensky", "flightaware", "tavily", "rights_rag", "specs_rag"] = Field(
         description="Fan-out spoke id (graph node name).",
     )
     task: str = Field(
@@ -106,7 +106,8 @@ class PlannedStep(BaseModel):
         description=(
             "Exact instruction for that spoke. flightaware: flight ident. "
             "opensky: icao24 hex or airport ICAO question. "
-            "tavily: web, NOTAM, or discovery query. Must be non-empty."
+            "tavily: web, NOTAM, or discovery query. "
+            "rights_rag / specs_rag: one full question. Must be non-empty."
         ),
     )
 
@@ -124,8 +125,9 @@ class SupervisorPlan(BaseModel):
     """Supervisor output for one user turn: intent, then spokes + pack order.
 
     `intent` picks the graph path (known telemetry, discovery+HITL, research, chat).
-    `spokes_to_call` is the Send() set for telemetry_known, or `tavily` alone for
-    discovery / research. Empty means synthesizer only.
+    `spokes_to_call` is the Send() set: live spokes for telemetry_known, `tavily`
+    alone for discovery, and any of tavily / rights_rag / specs_rag for research.
+    Empty means synthesizer only.
     """
 
     intent: Literal[
@@ -139,7 +141,8 @@ class SupervisorPlan(BaseModel):
             "picked one. You choose which spokes run; they run in parallel. "
             "telemetry_discovery: live status by airline/route with NO ident. "
             "Tavily only, then the human picks an ident. "
-            "general_knowledge: research with no live tracking. Tavily only. "
+            "general_knowledge: research with no live tracking. "
+            "Any of tavily, rights_rag, specs_rag. "
             "direct_chat: greeting or reformat. No spokes."
         ),
     )
@@ -159,7 +162,7 @@ class SupervisorPlan(BaseModel):
             "Null when no web search is needed."
         ),
     )
-    spokes_to_call: list[Literal["opensky", "flightaware", "tavily"]] = Field(
+    spokes_to_call: list[Literal["opensky", "flightaware", "tavily", "rights_rag", "specs_rag"]] = Field(
         default_factory=list,
         description=(
             "Domain spokes to execute IN PARALLEL. Allowed: "
@@ -169,15 +172,16 @@ class SupervisorPlan(BaseModel):
             "telemetry_known: any subset of opensky, flightaware, tavily that "
             "this question needs. Those spokes run in parallel. "
             "telemetry_discovery MUST be exactly ['tavily']. "
-            "general_knowledge MUST be exactly ['tavily']. "
+            "general_knowledge: one or more of tavily, rights_rag, specs_rag. "
+            "rights_rag and specs_rag are allowed ONLY for general_knowledge. "
             "direct_chat MUST be []."
         ),
     )
-    context_priority_order: list[Literal["opensky", "flightaware", "tavily"]] = Field(
+    context_priority_order: list[Literal["opensky", "flightaware", "tavily", "rights_rag", "specs_rag"]] = Field(
         default_factory=list,
         description=(
             "Order in which the synthesizer should pack spoke notes. "
-            "Allowed values only: opensky, flightaware, tavily. "
+            "Allowed values only: opensky, flightaware, tavily, rights_rag, specs_rag. "
             "Any other name is dropped. Duplicates are dropped. "
             "IF safety-critical spokes are selected — flightaware (NOAA METARs "
             "are fetched inside FlightAware only when a delay/hold/divert is "
@@ -237,7 +241,7 @@ class SupervisorPlan(BaseModel):
     @field_validator("plan", mode="before")
     @classmethod
     def _drop_unknown_plan_steps(cls, value: Any) -> list:
-        """Drop workers outside opensky | flightaware | tavily. Keep the rest.
+        """Drop workers that are not in VALID_FANOUT_SPOKES. Keep the rest.
 
         Runs before each row is parsed as a PlannedStep. A bad worker such as
         "noaa" or "synthesizer" is removed here so it does not reject the

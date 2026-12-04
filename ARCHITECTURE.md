@@ -30,12 +30,14 @@ A logged-in user asks something like “What’s the status of BA117?” or “L
 | `opensky` | A 6-character `icao24` hex | Marketed flight numbers (BA117), tails (9V-SKQ), airport arrivals/departures without a hex, schedules, web research |
 | `flightaware` | Flight numbers and tails, AeroAPI status, codeshares | Web research. Radar without a commercial ident |
 | `tavily` | Web research, schedules, finding a flight number, NOTAMs | Live FlightAware status, OpenSky ADS-B |
+| `rights_rag` | Passenger-rights regulations: delays, cancellations, refunds, baggage liability, airline fees | Any question that is not `general_knowledge` |
+| `specs_rag` | Aircraft type-certificate data: engines, certified weights, variants, seating limits | Any question that is not `general_knowledge` |
 
-NOAA is not a fourth spoke. `_enrich_formatted_with_noaa` runs inside `flightaware_live_status` only when AeroAPI reports delay, hold, divert, or a delay over 15 minutes.
+NOAA is not a separate spoke. `_enrich_formatted_with_noaa` runs inside `flightaware_live_status` only when AeroAPI reports delay, hold, divert, or a delay over 15 minutes.
 
 OpenSky is added only when the user text has a 6-character icao24. A flight number or a tail, even with the words “radar” or “tracking”, stays on FlightAware. There is no registration-to-icao24 map, so a tail cannot unlock OpenSky.
 
-An airline or route question with no ident is discovery: Tavily only, then the user picks an ident. A known ident may fan out any subset of the three spokes. The same spoke may run more than once when the tasks differ, such as FlightAware for BA117 and FlightAware for BA118. The synthesizer is allowed to say a commercial flight and an ADS-B hex cannot be joined.
+An airline or route question with no ident is discovery: Tavily only, then the user picks an ident. A known ident may fan out any subset of OpenSky, FlightAware, and Tavily. The same spoke may run more than once when the tasks differ, such as FlightAware for BA117 and FlightAware for BA118. The synthesizer is allowed to say a commercial flight and an ADS-B hex cannot be joined.
 
 ## 2) Four paths
 
@@ -50,16 +52,16 @@ ENTRY → supervisor
           │                 │  user picks ident
           │                 └── Command(goto="supervisor")
           │
-          ├─ general_knowledge → one Send per Tavily row → synthesizer → END
+          ├─ general_knowledge → one Send per Tavily / RAG row → synthesizer → END
           └─ direct_chat → synthesizer → END
 ```
 
 1. **Known ident** (`telemetry_known`). The user already gave an ident, or just picked one. The supervisor chooses any subset of OpenSky, FlightAware, and Tavily. Those calls run together.
 2. **Discovery** (`telemetry_discovery`). Live status with no ident, such as “Batik Air from KL to BLR”. Tavily only, then one pause. The reply is stored as a human message, scratch notes are cleared, and the supervisor runs again as a known-ident turn. The app does not pick a candidate itself.
-3. **General research** (`general_knowledge`). Regulations, news, or specs with no live tracking. Tavily only, then the synthesizer. No pause.
+3. **General research** (`general_knowledge`). Regulations, news, or specs with no live tracking. Any of Tavily, `rights_rag`, and `specs_rag`, then the synthesizer. No pause.
 4. **Direct chat** (`direct_chat`). A greeting, a rewrite, or anything the chat already answers. No spokes.
 
-Discovery and general research force `spokes_to_call` to `["tavily"]` after the model returns, so an OpenSky or FlightAware row is dropped. A greeting clears both lists.
+After the model returns, discovery forces `spokes_to_call` to `["tavily"]`. General research keeps only `tavily`, `rights_rag`, and `specs_rag`, and uses `tavily` if none is left. A known-ident turn drops the two RAG spokes. A greeting clears both lists.
 
 `recursion_limit` is 10. A nonsense reply on the discovery pause can loop until that limit. If LangGraph aborts, Streamlit calls the synthesizer on the notes collected so far and writes that partial answer back with `update_state`.
 
@@ -78,6 +80,8 @@ LangGraph (workflow.py)
         ├── opensky      Gemini tool plan, then the OpenSky API
         ├── flightaware  AeroAPI, NOAA only on a delay
         ├── tavily       web search
+        ├── rights_rag   Gemini File Search, regulations
+        ├── specs_rag    Gemini File Search, aircraft data sheets
         └── synthesizer  reorder notes, Gemini, optional Mem0 add
 ```
 
@@ -92,7 +96,9 @@ Streamlit is the UI process. It imports the compiled graph. There is no separate
 | `src/graph/workflow.py` | Graph plus `checkpoints.db` |
 | `src/db/auth_db.py` | Google identity to owned `thread_id`s |
 | `src/graph/nodes.py` | Supervisor, spokes, synthesizer, Mem0 helpers |
+| `src/graph/rag_nodes.py` | The two RAG spokes |
 | `src/tools/live_ops.py` | FlightAware, Tavily, NOAA |
+| `src/tools/rag_search.py` | Document search for the RAG spokes |
 
 Chat text is not stored in Streamlit session as the source of truth. Each paint reads `app_graph.get_state` for that `thread_id`. A new prompt sends only the new `HumanMessage`. Older turns are already in the checkpoint and the message reducer appends them. The prompt also clears turn scratch: `turn_notes=[]`, empty `plan`, `extract_memory=False`.
 
@@ -122,7 +128,7 @@ Defined in `src/graph/state.py`.
 
 `spokes_to_call` decides who runs. `plan` decides what each call does. A selected spoke with no row, or a row for a spoke that was not selected, fails the model schema and the keyword planner runs instead. An empty task fails earlier, on that row. An unknown name such as `noaa` or `synthesizer` is dropped before the set check. Two rows for one spoke do not fail the schema.
 
-A call’s identity is `(worker, normalized task)`. Normalization lowercases, trims, and collapses whitespace, and that string is only a comparison key. The spoke still receives the original task. Caps count distinct tasks: OpenSky 2, FlightAware 2, Tavily 5.
+A call’s identity is `(worker, normalized task)`. Normalization lowercases, trims, and collapses whitespace, and that string is only a comparison key. The spoke still receives the original task. Caps count distinct tasks: OpenSky 2, FlightAware 2, Tavily 5, `rights_rag` 2, `specs_rag` 2.
 
 `turn_notes=[]` at the start of a prompt clears the scratch pad so the previous turn’s tool output does not leak. Parallel calls append. There is no per-message character clip. The supervisor, the synthesizer, and OpenSky read the 20-message window.
 
@@ -138,7 +144,7 @@ Send(worker, {**state, "task": task})
 
 The extra `task` key is how two calls to the same node stay distinct. Caps, duplicate drops, and the spoke allow-list already happened in the supervisor. The router does not filter again. A greeting, or a turn with no spokes, goes straight to the synthesizer.
 
-LangGraph waits until every send in that step finishes, then merges notes. Discovery then goes to the clarification pause. Every other Tavily hop, and every OpenSky or FlightAware hop, goes to the synthesizer. Spokes do not return to the supervisor except through the clarification resume.
+LangGraph waits until every send in that step finishes, then merges notes. Discovery then goes to the clarification pause. Every other Tavily hop, and every OpenSky, FlightAware, or RAG hop, goes to the synthesizer. Spokes do not return to the supervisor except through the clarification resume.
 
 Discovery calls Tavily, possibly several different queries. Gemini reads every Tavily note and returns at most 6 idents (`CandidateFlights`). It does not write the question. The pause is `interrupt()`. If idents exist, the question lists them and asks for the exact identifier. If the list is empty, a fixed sentence asks for a flight number or tail. Resume is `Command(resume=user_text)`. There is no static edge off `clarification_node`.
 
@@ -152,7 +158,9 @@ Discovery calls Tavily, possibly several different queries. Gemini reads every T
 
 **Tavily.** Uses the payload task as-is and calls Tavily. No LLM.
 
-**Synthesizer.** Gemini writes one answer. Notes are packed in `context_priority_order`. FlightAware and Tavily stay at an edge of that list so weather and NOTAMs are not buried in the middle. Every note for a spoke is grouped in that spoke’s one slot. The model must not invent a marketed flight number from a callsign, and an OpenSky miss is not “the flight does not exist”. Live OpenSky states are also stamped into the chat message. Mem0 `add` runs only when `extract_memory` is true.
+**RAG spokes.** `rights_rag` and `specs_rag` each make one Gemini call with File Search on, against their own store. The call times out at 30 seconds. The note holds the answer, the citations (title, version, and page if Gemini returns one), and whether anything relevant was found. If Gemini retrieved no text, its answer is dropped. A failed search becomes an error note and the turn continues. The stores are built by `scripts/ingest_docs.py` from `rag_sources.yaml`, and their ids are in `data/vectorstore/`, which is gitignored.
+
+**Synthesizer.** Gemini writes one answer. Notes are packed in `context_priority_order`. FlightAware and Tavily stay at an edge of that list so weather and NOTAMs are not buried in the middle. Every note for a spoke is grouped in that spoke’s one slot. The model must not invent a marketed flight number from a callsign, and an OpenSky miss is not “the flight does not exist”. The prompt allows legal amounts only from `rights_rag` notes or an earlier answer in the chat. Live OpenSky states are also stamped into the chat message. Mem0 `add` runs only when `extract_memory` is true.
 
 ## 8) OpenSky
 
@@ -186,7 +194,7 @@ Tavily runs only from the Tavily node. Without `TAVILY_API_KEY` it returns a not
 
 `src/ui/metro_progress.py` draws one station per spoke, even when that spoke runs twice. Stations light together after the supervisor, because the calls are parallel. A second finished call appends its card under the first. A later success does not clear an earlier warning.
 
-Names: supervisor is Flight Ops Router, Tavily is Web Research, FlightAware is Commercial Flight Engine, OpenSky is Physical Airspace Radar, synthesizer is Intelligence Synthesizer.
+Names: supervisor is Flight Ops Router, Tavily is Web Research, `rights_rag` is Regulations Library, `specs_rag` is Aircraft Specs Library, FlightAware is Commercial Flight Engine, OpenSky is Physical Airspace Radar, synthesizer is Intelligence Synthesizer.
 
 ## 11) Mem0
 
@@ -220,6 +228,7 @@ Routing eval is separate from those live traces. `scripts/create_langsmith_datas
 | OpenSky tool plan | Gemini `gemini-2.5-flash` by default | Only when a hex or an airport movement is present |
 | FlightAware and NOAA | — | No |
 | Tavily | — | No |
+| RAG spokes | Gemini, same `SPOKE_MODEL` setting | Yes, one call per search |
 | Synthesizer | Gemini | Yes |
 
 Getters in `src/graph/models.py` rebuild when `SUPERVISOR_MODEL` or `SPOKE_MODEL` changes.
@@ -233,17 +242,21 @@ aviation_agent/
 ├── ARCHITECTURE.md
 ├── scripts/
 │   ├── create_langsmith_dataset.py
-│   └── evaluate_routing.py
+│   ├── evaluate_routing.py
+│   └── ingest_docs.py
 └── src/
     ├── db/auth_db.py
     ├── graph/
     │   ├── models.py
     │   ├── state.py
     │   ├── nodes.py
+    │   ├── rag_nodes.py
     │   ├── supervisor.py      # re-export only
     │   └── workflow.py
     ├── mcp_servers/opensky_mcp.py
+    ├── rag/                   # RAG settings and manifest checks
     ├── tools/live_ops.py
+    ├── tools/rag_search.py
     └── ui/metro_progress.py
 ```
 
@@ -257,6 +270,7 @@ aviation_agent/
 - NOAA text is a nearby METAR, not a proven cause of the delay.
 - The keyword planner is the fallback, not the live router.
 - The routing eval does not grade answer quality or Mem0 retrieval.
+- The RAG spokes do not run when the question has a flight number.
 
 ## 16) Evaluation: supervisor routing
 
@@ -326,6 +340,7 @@ The model's output is not deterministic, so a rerun can differ by a case or two.
 ### Limitations
 
 - 51 hand-written cases. The earlier chat in history cases is scripted, not taken from real sessions.
+- The run predates the RAG spokes and the supervisor prompt changes that came with them. No case tests RAG routing.
 - Routing only. There is no eval of answer quality, grounding, hallucination, or tool output yet.
 - The spokes check only tests which spokes are included or excluded. It does not check plan tasks, idents, per-spoke caps, or repeated calls to the same spoke.
 - One repetition, so there is no measure of run-to-run variance.

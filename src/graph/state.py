@@ -18,7 +18,10 @@ from langgraph.graph.message import add_messages
 MESSAGE_WINDOW = 20
 
 # Fan-out spoke ids used by Send() and context_priority_order.
-VALID_FANOUT_SPOKES = ("opensky", "flightaware", "tavily")
+VALID_FANOUT_SPOKES = ("opensky", "flightaware", "tavily", "rights_rag", "specs_rag") # ig this is changed as well
+
+# Document-search spokes. Only the general_knowledge intent may use them.
+RAG_SPOKES = ("rights_rag", "specs_rag")
 
 # Per-spoke caps for a single user-message turn. Counted against DISTINCT tasks
 # per spoke (see task_key), not against how many times a spoke name appears.
@@ -26,6 +29,8 @@ SPOKE_CAPS = {
     "opensky": 2,
     "flightaware": 2,
     "tavily": 5,
+    "rights_rag": 2,
+    "specs_rag": 2,
 }
 
 
@@ -41,6 +46,8 @@ WORKER_TO_FANOUT = {
     "opensky": "opensky",
     "flightaware": "flightaware",
     "tavily": "tavily",
+    "rights_rag": "rights_rag",
+    "specs_rag": "specs_rag",
     # NOAA METARs live inside FlightAware (delay/hold/divert only).
     "noaa": "flightaware",
     "Spoke_1_OpenSky": "opensky",
@@ -116,7 +123,7 @@ class AgentState(TypedDict):
     search_query: str | None
 
     # Distinct spoke ids in the plan (graph node names), each listed once:
-    # opensky | flightaware | tavily
+    # opensky | flightaware | tavily | rights_rag | specs_rag
     spokes_to_call: list[str]
 
     # Synthesizer pack order (may differ from execution order).

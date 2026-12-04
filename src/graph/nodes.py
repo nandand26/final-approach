@@ -26,6 +26,7 @@ from pydantic import BaseModel, Field, field_validator
 
 from src.graph.state import (
     MESSAGE_WINDOW,
+    RAG_SPOKES,
     SPOKE_CAPS,
     VALID_FANOUT_SPOKES,
     WORKER_TO_FANOUT,
@@ -45,9 +46,9 @@ from src.tools.live_ops import (
 
 logger = logging.getLogger(__name__)
 
-# Spoke ids are VALID_FANOUT_SPOKES: opensky, flightaware, tavily.
+# Spoke ids are VALID_FANOUT_SPOKES: opensky, flightaware, tavily, rights_rag, specs_rag.
 # WORKER_TO_FANOUT is the only alias table. It rewrites Spoke_1_OpenSky,
-# noaa, and the other old names into those three ids before any check.
+# noaa, and the other old names into those ids before any check.
 
 # Acronyms that look like airline idents (letter+digit) but are not flight numbers.
 _FLIGHT_IDENT_STOPWORDS = frozenset(
@@ -369,6 +370,43 @@ def _enforce_spoke_caps(
     return cleaned
 
 
+# Regulation, aircraft and engine names that look like flight numbers (letters + digits).
+_NOT_FLIGHT_NUMBERS = frozenset({"eu261", "uk261", "atr42", "atr72", "cfm56"})
+_RIGHTS_SIGNALS = (
+    "compensation", "refund", "passenger right", "denied boarding", "eu261", "eu 261",
+    "uk261", "montreal convention", "baggage liability", "lost baggage", "lost luggage",
+    "damaged baggage", "cancellation fee", "baggage fee", "airline fee",
+)
+_SPECS_SIGNALS = (
+    "type certificate", "tcds", "certified", "certification", "takeoff weight",
+    "take-off weight", "landing weight", "mtow", "seating limit", "seating capacity",
+    "maximum seats", "max seats", "which engines", "what engines", "variants",
+)
+
+
+def _heuristic_rag_plan(user_text: str) -> list[dict[str, str]]:
+    """Offline RAG signals. [] when the message isn't a document question.
+
+    Reads the latest message only. A flight number, an icao24 hex, or a request to
+    rewrite an earlier answer is left to the normal rules in _heuristic_plan.
+    """
+    latest = (user_text or "").lower()
+    idents = set(re.findall(r"\b[a-z]{2,3}\d{1,5}\b", latest)) - _NOT_FLIGHT_NUMBERS
+    if idents or _extract_opensky_icao24(latest):
+        return []
+    if any(word in latest for word in ("summarize", "reformat", "rewrite", "repeat that")):
+        return []
+
+    workers: list[str] = []
+    if any(signal in latest for signal in _RIGHTS_SIGNALS):
+        workers.append("rights_rag")
+    if any(signal in latest for signal in _SPECS_SIGNALS):
+        workers.append("specs_rag")
+    if workers and any(signal in latest for signal in ("news", "notam", "recent", "latest")):
+        workers.append("tavily")
+    return [{"worker": worker, "task": user_text.strip()} for worker in workers]
+
+
 def _heuristic_plan(user_text: str, history_blob: str) -> list[dict[str, str]]:
     """Offline Plan-and-Execute fallback when supervisor_llm is unavailable.
 
@@ -376,7 +414,12 @@ def _heuristic_plan(user_text: str, history_blob: str) -> list[dict[str, str]]:
       Spoke 1 → physical ADS-B / OpenSky (icao24, altitude, airport movements)
       Spoke 2 → FlightAware commercial status + NOAA METARs
       Spoke 3 → Tavily web research (schedules, airline/route without flight #)
+      RAG     → regulations / aircraft specs (checked first, see _heuristic_rag_plan)
     """
+    rag_plan = _heuristic_rag_plan(user_text)
+    if rag_plan:
+        return _enforce_spoke_caps(rag_plan)
+
     text = f"{user_text}\n{history_blob}".lower()
     latest = (user_text or "").lower()
     task = (user_text or "").strip()
@@ -543,7 +586,7 @@ def _unique_fanout(names: list[str]) -> list[str]:
 
     Review: this is the allow-list used before Send. Aliases such as
     Spoke_2_LiveOps or noaa are rewritten by WORKER_TO_FANOUT, then anything
-    that is still not opensky|flightaware|tavily is dropped. Duplicates go too.
+    that is still not in VALID_FANOUT_SPOKES is dropped. Duplicates go too.
     """
     seen: set[str] = set()
     out: list[str] = []
@@ -562,7 +605,7 @@ def _default_context_priority_order(spokes: list[str]) -> list[str]:
     Review: pack order for the synthesizer, not the order spokes execute.
     FlightAware may carry NOAA METARs on delay; Tavily carries NOTAMs.
     Those two are placed first so they are not buried in the middle of the prompt.
-    OpenSky, when selected, follows them.
+    OpenSky and the RAG spokes, when selected, follow them.
     """
     selected = _unique_fanout(spokes)
     safety = [s for s in ("flightaware", "tavily") if s in selected]
@@ -734,6 +777,10 @@ def _offline_supervisor(
         intent = "telemetry_known"
         flight_number = ident
         search_query = user_text if "tavily" in spokes else None
+    elif any(spoke in RAG_SPOKES for spoke in spokes):
+        # Before live_route: "delay" in a rights question is not a live lookup.
+        intent, flight_number = "general_knowledge", None
+        search_query = user_text if "tavily" in spokes else None
     elif live_route:
         intent = "telemetry_discovery"
         flight_number, search_query = None, user_text
@@ -801,10 +848,22 @@ def _llm_generate_plan(
         "Never flightaware. Never opensky. Tavily finds candidates, then a human "
         "picks the ident. Do not pick one yourself.\n"
         "3. General research. Regulations, specs, theory, or news with no live "
-        "tracking. intent is general_knowledge. spokes_to_call is exactly [tavily]. "
+        "tracking. intent is general_knowledge. spokes_to_call is one or more of "
+        "tavily, rights_rag, specs_rag (see GENERAL_KNOWLEDGE SPOKES). "
         "Never flightaware. Never opensky. flight_number is null.\n"
         "4. Greeting or reformat, or anything the chat already answers. "
         "intent is direct_chat. spokes_to_call is [] and plan is [].\n\n"
+        "GENERAL_KNOWLEDGE SPOKES:\n"
+        "- rights_rag: passenger rights, delays, cancellations, refunds, baggage "
+        "liability, airline fees.\n"
+        "- specs_rag: aircraft certification, engines, certified weights, variants, "
+        "seating limits.\n"
+        "- tavily: news, NOTAMs, schedules, recent changes, and any other topic.\n"
+        "- A mixed question uses more than one.\n"
+        "- rights_rag and specs_rag are ONLY for general_knowledge. Never use them "
+        "with any other intent.\n"
+        "- Regulation and aircraft names (EU261, ATR 72, A320, 737 MAX 8) are NOT "
+        "flight idents.\n\n"
         "CRITICAL OPENSKY ROUTING RULE: NEVER add opensky to the spokes_to_call "
         "list unless a 6-character ICAO24 hex code is explicitly provided in the "
         "user's query. The OpenSky tool will fail without this exact hex code. "
@@ -822,6 +881,10 @@ def _llm_generate_plan(
         "- User then replies 'ID8085' → telemetry_known for ID8085, "
         "whatever spokes that ident needs, in parallel.\n"
         "- 'What is a METAR?' → general_knowledge, [tavily].\n"
+        "- 'What am I owed if my flight is cancelled?' → general_knowledge, [rights_rag].\n"
+        "- 'Maximum takeoff weight of the 787-9?' → general_knowledge, [specs_rag].\n"
+        "- 'EU261 delay rules and any recent changes' → general_knowledge, "
+        "[rights_rag, tavily].\n"
         "- 'Hi' → direct_chat, no spokes.\n\n"
         "CONTEXT:\n"
         "- Read the full chat history before classifying. Resolve 'that flight' "
@@ -831,21 +894,25 @@ def _llm_generate_plan(
         "- opensky = ADS-B by icao24 hex or airport ICAO. Soft-fails without a hex.\n"
         "- flightaware = AeroAPI status. NOAA METARs run INSIDE this spoke only "
         "on delay/hold/divert. Requires a flight ident.\n"
-        "- tavily = web research, NOTAMs, and flight-number discovery.\n\n"
+        "- tavily = web research, NOTAMs, and flight-number discovery.\n"
+        "- rights_rag = search of indexed passenger-rights regulations.\n"
+        "- specs_rag = search of indexed aircraft type-certificate data sheets.\n\n"
         "PLAN (`plan`) — required, one row per spoke CALL:\n"
         "- worker is the spoke id. task is the exact text that call must run.\n"
         "- flightaware task = the flight ident only (BA117).\n"
         "- opensky task = the icao24 hex or airport ICAO question.\n"
         "- tavily task = the web, NOTAM, or discovery query.\n"
+        "- rights_rag and specs_rag task = one full question that makes sense "
+        "without the chat history.\n"
         "- List each spoke once in spokes_to_call. Every spoke in spokes_to_call "
         "needs at least one plan row, and plan rows may use only those spokes. "
         "Do not omit plan when spokes_to_call is non-empty.\n"
         "- You may plan more than one call to the same spoke ONLY when the tasks "
         "are genuinely different (for example flightaware BA117 and flightaware "
         "BA118), up to the cap. NEVER repeat an identical task for the same spoke.\n"
-        "- telemetry_discovery and general_knowledge stay Tavily only. Several "
-        "tavily rows are allowed when the tasks differ, up to the cap. Never add "
-        "opensky or flightaware on those intents.\n\n"
+        "- telemetry_discovery stays Tavily only. Several tavily rows are allowed "
+        "when the tasks differ, up to the cap. Never add opensky or flightaware on "
+        "telemetry_discovery or general_knowledge.\n\n"
         "Also return flight_number (ident or null) and search_query "
         "(Tavily string, or null when Tavily is not selected).\n"
         f"Cap on DISTINCT tasks per spoke ({ {k: SPOKE_CAPS[k] for k in VALID_FANOUT_SPOKES} }).\n"
@@ -853,7 +920,7 @@ def _llm_generate_plan(
         "CONTEXT PRIORITY ORDER (pack order, not execution order):\n"
         "- If flightaware and/or tavily are selected, put them at the absolute "
         "start OR end of context_priority_order (lost-in-the-middle). "
-        "Only ids: opensky, flightaware, tavily.\n\n"
+        "Only ids: opensky, flightaware, tavily, rights_rag, specs_rag.\n\n"
         "MEMORY GATE (`extract_memory`):\n"
         "- true ONLY when the latest message explicitly sets how you should "
         "behave, format answers, or remember personal context.\n"
@@ -886,13 +953,20 @@ def _llm_generate_plan(
         intent = str(getattr(result, "intent", "") or "").strip()
         if intent not in _SUPERVISOR_INTENTS:
             intent = "direct_chat"
-        # Discovery and research are Tavily only. A greeting runs nothing.
-        # A known ident keeps whatever spokes the supervisor selected.
-        if intent in {"telemetry_discovery", "general_knowledge"}:
+        flight_number = (getattr(result, "flight_number", None) or "").strip() or None
+        # Discovery is Tavily only. Research is Tavily and/or the RAG spokes.
+        # A greeting runs nothing. A known ident keeps the spokes the supervisor
+        # selected, minus the RAG spokes.
+        if intent == "telemetry_discovery":
             spokes = ["tavily"]
+        elif intent == "general_knowledge":
+            spokes = [s for s in spokes if s == "tavily" or s in RAG_SPOKES] or ["tavily"]
         elif intent == "direct_chat":
             spokes = []
-        flight_number = (getattr(result, "flight_number", None) or "").strip() or None
+        elif any(s in RAG_SPOKES for s in spokes):
+            spokes = [s for s in spokes if s not in RAG_SPOKES]
+            if not spokes:  # it chose only RAG: still run something for this question
+                spokes = ["flightaware" if flight_number else "tavily"]
         search_query = (getattr(result, "search_query", None) or "").strip() or None
         plan = _plan_from_spokes(
             spokes,
@@ -1554,7 +1628,10 @@ def synthesizer_node(state: AgentState) -> dict:
         _note_content(note) for note in ordered_notes if _note_content(note).strip()
     ]
     history = _conversation_texts(state, limit=MESSAGE_WINDOW)
-    resolved = _resolve_flight_ident(state)
+    # A document question has no active flight, and "EU261" or "the 787" would be
+    # misread as one.
+    has_rag_note = any(_note_spoke(note) in RAG_SPOKES for note in raw_notes)
+    resolved = None if has_rag_note else _resolve_flight_ident(state)
     opensky_block = _format_opensky_durable_block(chunks)
 
     model = get_spoke_llm()
@@ -1596,7 +1673,21 @@ def synthesizer_node(state: AgentState) -> dict:
                             "'[supervisor]' / markdown headers. Write a clean passenger-facing answer.\n"
                             "- If FlightAware returned empty/error for a bad ident (e.g. N1) "
                             "but Tavily named real flights (e.g. EK568/EK569), trust Tavily "
-                            "for the flight numbers and say live status was unavailable."
+                            "for the flight numbers and say live status was unavailable.\n"
+                            "- rights_rag and specs_rag notes come from official documents. "
+                            "Keep their numbers and citations (title, version, page) exactly "
+                            "as given. Never invent or round them.\n"
+                            "- Legal amounts (compensation, refunds, liability limits) may come "
+                            "ONLY from rights_rag notes, or from your own earlier answer in this "
+                            "conversation. Never take them from Tavily or from memory. If the "
+                            "user asks for one and there is no rights_rag note, give no amount. "
+                            "Suggest asking about the rules in a separate question without a "
+                            "flight number.\n"
+                            "- If a rights_rag or specs_rag note has found=false, say the "
+                            "documents had nothing relevant, or that the search failed if it has "
+                            "an error. Do not guess the answer.\n"
+                            "- If a value is only in a figure or table the note refers to, cite "
+                            "that document and page instead of giving a value."
                         )
                     ),
                     HumanMessage(
@@ -1612,7 +1703,9 @@ def synthesizer_node(state: AgentState) -> dict:
             final_report = _llm_text(response)
             if (
                 not final_report.strip()
-                or final_report.lstrip().startswith(("[Spoke_", "[supervisor]"))
+                or final_report.lstrip().startswith(
+                    ("[Spoke_", "[supervisor]", "[rights_rag]", "[specs_rag]")
+                )
             ):
                 final_report = _fallback_report(chunks)
         except Exception:  # noqa: BLE001
@@ -1742,6 +1835,17 @@ def _format_opensky_durable_block(chunks: list[str]) -> str | None:
     return "\n".join(lines)
 
 
+def _rag_fallback_text(result: dict[str, Any]) -> str:
+    """One RAG result as plain text: the answer plus its sources."""
+    if not result.get("found"):
+        return str(result.get("error") or "The documents had nothing relevant.")
+    sources = []
+    for cite in result.get("citations") or []:
+        page = f"page {cite['page']}" if cite.get("page") else None
+        sources.append(", ".join(str(x) for x in (cite.get("title"), cite.get("version"), page) if x))
+    return f"{result.get('answer')}\nSources: {'; '.join(sources) or 'not given'}"
+
+
 def _fallback_report(chunks: list[str]) -> str:
     """Build a short readable report when the synthesizer LLM is unavailable."""
     if not chunks:
@@ -1749,6 +1853,15 @@ def _fallback_report(chunks: list[str]) -> str:
             "Aviation Intelligence Report\n"
             "No worker outputs were available to synthesize."
         )
+
+    # RAG answers are already readable text, so they are shown as they are.
+    rag_answers: list[str] = []
+    for note in chunks:
+        if not str(note).startswith(("[rights_rag]", "[specs_rag]")):
+            continue
+        for blob in _extract_json_blobs_from_text(str(note)):
+            if isinstance(blob, dict) and "found" in blob:
+                rag_answers.append(_rag_fallback_text(blob))
 
     # Prefer airline idents discovered in web notes over dumping raw JSON.
     web_idents: list[str] = []
@@ -1769,7 +1882,9 @@ def _fallback_report(chunks: list[str]) -> str:
         "Aviation Fleet & Operational Intelligence Report",
         "==============================================",
     ]
-    if web_idents:
+    if rag_answers:
+        lines.extend(rag_answers)
+    elif web_idents:
         lines.append(
             "Flight numbers found in web research: " + ", ".join(web_idents)
         )

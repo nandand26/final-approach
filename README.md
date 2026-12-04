@@ -13,6 +13,7 @@ It is a portfolio demo: real APIs, real Google login, local SQLite chat history.
 | FlightAware | Live commercial status for a flight number or tail (BA117, 9V-SKQ) |
 | OpenSky | Live ADS-B when the question includes a 6-character icao24 hex |
 | Tavily | Web research, NOTAMs, and finding a flight number when the user did not give one |
+| Gemini File Search | Passenger-rights regulations and aircraft type-certificate data, for questions with no flight number |
 | NOAA | Weather, only inside FlightAware, and only when that flight is delayed, holding, or diverted |
 
 A question with no flight number, such as "Batik Air from KL to BLR", searches the web and then pauses so you can pick the ident. A greeting or a rewrite of the last answer does not call any of these.

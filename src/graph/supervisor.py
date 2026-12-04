@@ -4,7 +4,7 @@ Three paths (`SupervisorPlan.intent`):
   - telemetry_known → parallel Send(flightaware, opensky[, tavily])
   - telemetry_discovery → tavily, then clarification_node interrupt,
     Command(goto="supervisor") after the user picks an ident
-  - general_knowledge → tavily or synthesizer (no flightaware / opensky)
+  - general_knowledge → tavily, rights_rag and/or specs_rag (no flightaware / opensky)
   - direct_chat → synthesizer
 
 NOAA METARs stay inside FlightAware (delay/hold/divert only).

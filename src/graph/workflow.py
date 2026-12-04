@@ -5,7 +5,8 @@ may run more than once with different tasks. Each Send carries its own task.
 Path 2 (telemetry_discovery): one Send() per Tavily plan row, then
 clarification_node interrupt → Command(goto="supervisor"). No static edge
 off clarification_node.
-Path 3a (general_knowledge): one Send() per Tavily plan row, then synthesizer.
+Path 3a (general_knowledge): one Send() per Tavily / rights_rag / specs_rag plan
+row, then synthesizer.
 Path 3b (direct_chat): synthesizer. No tools.
 """
 
@@ -26,6 +27,7 @@ from src.graph.nodes import (
     supervisor_node,
     synthesizer_node,
 )
+from src.graph.rag_nodes import rights_rag_node, specs_rag_node
 from src.graph.state import VALID_FANOUT_SPOKES, AgentState
 
 # Project root: src/graph/workflow.py -> src -> aviation_agent/
@@ -36,10 +38,10 @@ CHECKPOINT_DB_PATH = _PROJECT_ROOT / "checkpoints.db"
 def _route_after_supervisor(state: AgentState):
     """Intent → a Send list, or the synthesizer.
 
-    Discovery and general research already stored a Tavily-only plan, so the
-    sends stay Tavily-only. After those calls finish, _route_after_tavily
-    sends discovery to clarification and research to the synthesizer. A
-    greeting goes straight to the synthesizer.
+    The supervisor already limited the plan to the spokes its intent allows:
+    Tavily only for discovery, Tavily and the RAG spokes for general research.
+    After Tavily finishes, _route_after_tavily sends discovery to clarification
+    and research to the synthesizer. A greeting goes straight to the synthesizer.
     """
     intent = str(state.get("intent") or "")
     spokes = [
@@ -93,6 +95,8 @@ workflow.add_node("supervisor", supervisor_node)
 workflow.add_node("opensky", spoke_1_opensky_node)
 workflow.add_node("flightaware", spoke_2_liveops_node)
 workflow.add_node("tavily", spoke_3_websearch_node)
+workflow.add_node("rights_rag", rights_rag_node)
+workflow.add_node("specs_rag", specs_rag_node)
 # destinations= declares the Command(goto=) target only. No static edge,
 # so this node does not also fall through to END.
 workflow.add_node(
@@ -111,6 +115,8 @@ workflow.add_conditional_edges(
         "opensky",
         "flightaware",
         "tavily",
+        "rights_rag",
+        "specs_rag",
         "synthesizer",
     ],
 )
@@ -125,6 +131,8 @@ workflow.add_conditional_edges(
 
 workflow.add_edge("opensky", "synthesizer")
 workflow.add_edge("flightaware", "synthesizer")
+workflow.add_edge("rights_rag", "synthesizer")
+workflow.add_edge("specs_rag", "synthesizer")
 workflow.add_edge("synthesizer", END)
 
 # On-disk SQLite checkpointer: each thread_id keeps isolated chat memory
