@@ -69,12 +69,13 @@ from __future__ import annotations
 import asyncio
 import inspect
 import sys
+from collections import defaultdict  # groups pass/fail results by category in main()
 from pathlib import Path
 from typing import Any
 
 from dotenv import load_dotenv
 from langchain_core.messages import AIMessage, HumanMessage
-from langsmith import evaluate
+from langsmith import Client, evaluate  # Client: one shared client, flushed before exit
 from langsmith.schemas import Example, Run
 
 # App imports expect the project root on sys.path (same layout as Streamlit app.py).
@@ -87,7 +88,8 @@ load_dotenv(_PROJECT_ROOT / ".env")
 from src.graph.nodes import supervisor_node  # noqa: E402
 
 # Must match the name created by scripts/create_langsmith_dataset.py (cloud copy).
-DATASET_NAME = "FinalApproach_Routing_Eval_v2"
+# v6: matches the new name in create_langsmith_dataset.py.
+DATASET_NAME = "FinalApproach_Routing_Eval_v6_Unified"
 # LangSmith names experiments "{EXPERIMENT_PREFIX}-{timestamp}" (or similar).
 EXPERIMENT_PREFIX = "Routing_Supervisor_Test"
 # Empty user_id skips Mem0 search in supervisor_node (_search_user_memories returns []).
@@ -265,16 +267,71 @@ def main() -> int:
         f"Starting LangSmith evaluate on dataset {DATASET_NAME!r} "
         f"(experiment_prefix={EXPERIMENT_PREFIX!r})..."
     )
+    # One client for the whole run, so it can be flushed before the script exits.
+    client = Client()
+
     # max_concurrency=2: 18 OpenAI supervisor calls; lower if you hit rate limits.
     results = evaluate(
         predict_routing, # our main fountion which evaluates the supervisor routing labels.
         data=DATASET_NAME, # the name of the dataset we want to evaluate.
         evaluators=[evaluate_intent, evaluate_memory, evaluate_spokes], # the evaluators we want to use, all evaluators must return a dict with key, score, and comment.
         experiment_prefix=EXPERIMENT_PREFIX,
+        client=client,  # use the shared client above
+        num_repetitions=3,  # run every case 3 times: the model is not deterministic
+        blocking=True,  # wait for every run, so the summary below sees all results
         max_concurrency=2,
     )
+
+    # Local summary, computed from the results in memory. It doesn't depend on
+    # LangSmith's UI, which left some scores empty in the v2 run.
+    rows = list(results)
+    total = len(rows)
+    intent_ok = spokes_ok = mem_ok = joint_ok = 0
+    by_cat: dict[str, list[bool]] = defaultdict(list)
+    failures: list[tuple[str, dict[str, Any], str]] = []
+
+    for row in rows:
+        s = {r.key: r.score for r in row["evaluation_results"]["results"]}
+        i_ok = s.get("intent") == 1
+        sp_ok = s.get("spokes") == 1
+        m_ok = s.get("memory") == 1
+        j_ok = i_ok and sp_ok and m_ok
+
+        intent_ok += i_ok
+        spokes_ok += sp_ok
+        mem_ok += m_ok
+        joint_ok += j_ok
+
+        ex = row["example"]
+        cat = (ex.metadata or {}).get("category", "unknown")
+        by_cat[cat].append(j_ok)
+        if not j_ok:
+            failures.append((cat, s, str((ex.inputs or {}).get("prompt", ""))))
+
+    print(
+        f"\nLOCAL SUMMARY ({total} runs): "
+        f"Joint {joint_ok}/{total} ({joint_ok / total:.1%}) | "
+        f"Intent {intent_ok}/{total} ({intent_ok / total:.1%}) | "
+        f"Spokes {spokes_ok}/{total} ({spokes_ok / total:.1%}) | "
+        f"Memory {mem_ok}/{total} ({mem_ok / total:.1%})"
+    )
+    # Per-category pass rate shows which kind of question breaks routing.
+    print("\nBY CATEGORY:")
+    for cat in sorted(by_cat):
+        vals = by_cat[cat]
+        passed = sum(vals)
+        print(f"  {cat:22s}: {passed:3d}/{len(vals):3d} ({passed / len(vals):.1%})")
+
+    # Every failed run, with its scores and prompt, for quick triage.
+    if failures:
+        print(f"\nFAILURES ({len(failures)}):")
+        for cat, s, prompt in failures:
+            print(f"  [{cat}] {s} | {prompt}")
+
     print("Evaluation finished. Open LangSmith → Datasets → Experiments for details.")
     print(results)
+    # Send any queued traces and feedback to LangSmith before the process exits.
+    client.flush()
     return 0
 
 
