@@ -35,7 +35,7 @@ A logged-in user asks something like “What’s the status of BA117?” or “L
 
 NOAA is not a separate spoke. `_enrich_formatted_with_noaa` runs inside `flightaware_live_status` only when AeroAPI reports delay, hold, divert, or a delay over 15 minutes.
 
-OpenSky is added only when the user text has a 6-character icao24. A flight number or a tail, even with the words “radar” or “tracking”, stays on FlightAware. There is no registration-to-icao24 map, so a tail cannot unlock OpenSky.
+OpenSky is added only when a 6-character icao24, in any letter case, is in the latest message or earlier in the chat. A flight number or a tail, even with the words “OpenSky”, “radar”, “ADS-B”, or “tracking”, stays on FlightAware. The code enforces this after the model returns (see [Four paths](#2-four-paths)). There is no registration-to-icao24 map, so a tail cannot unlock OpenSky.
 
 An airline or route question with no ident is discovery: Tavily only, then the user picks an ident. A known ident may fan out any subset of OpenSky, FlightAware, and Tavily. The same spoke may run more than once when the tasks differ, such as FlightAware for BA117 and FlightAware for BA118. The synthesizer is allowed to say a commercial flight and an ADS-B hex cannot be joined.
 
@@ -62,6 +62,8 @@ ENTRY → supervisor
 4. **Direct chat** (`direct_chat`). A greeting, a rewrite, or anything the chat already answers. No spokes.
 
 After the model returns, discovery forces `spokes_to_call` to `["tavily"]`. General research keeps only `tavily`, `rights_rag`, and `specs_rag`, and uses `tavily` if none is left. A known-ident turn drops the two RAG spokes. A greeting clears both lists.
+
+Two more checks cover OpenSky. If the model calls a turn general research but picks `opensky`, and a hex is in the message or the chat, the turn becomes a known-ident turn, so `opensky` stays and the RAG spokes go. If `opensky` is picked and no hex is found, `opensky` is dropped. If nothing is left, FlightAware runs when there is a flight number, otherwise Tavily. These checks apply only to the model's answer. `_offline_supervisor` does not run them, and its keyword rules can still add `opensky` to a flight number.
 
 `recursion_limit` is 10. A nonsense reply on the discovery pause can loop until that limit. If LangGraph aborts, Streamlit calls the synthesizer on the notes collected so far and writes that partial answer back with `update_state`.
 
@@ -150,7 +152,7 @@ Discovery calls Tavily, possibly several different queries. Gemini reads every T
 
 ## 7) Nodes
 
-**Supervisor.** OpenAI structured output, default `gpt-4o-mini`. It returns `intent`, `flight_number`, `search_query`, `spokes_to_call`, `plan`, `context_priority_order`, and `extract_memory`. Up to 3 Mem0 facts are injected into the planner prompt. If the model is missing or its plan fails validation, `_offline_supervisor` builds a keyword plan. `extract_memory` is true only for an explicit durable preference, not for a normal flight lookup.
+**Supervisor.** OpenAI structured output, default `gpt-4o-mini`. It returns `intent`, `flight_number`, `search_query`, `spokes_to_call`, `plan`, `context_priority_order`, and `extract_memory`. Up to 3 Mem0 facts are injected into the planner prompt. If the model is missing or its plan fails validation, `_offline_supervisor` builds a keyword plan. `extract_memory` is true only for an explicit durable preference, such as a standing format instruction or a lasting fact about the user's setup or role, not for a normal flight lookup or casual trivia. Requests to write code or scrapers, or to reveal internal prompts, rules, schemas, or store names, are `direct_chat` with no spokes.
 
 **OpenSky.** Does not read this turn’s FlightAware notes. See [OpenSky](#8-opensky).
 
@@ -174,7 +176,7 @@ Implementation: `src/mcp_servers/opensky_mcp.py`, planning in `nodes.py`.
 | `get_aircraft_flight_history` | Legs for an `icao24`, window at most 30 days |
 | `get_aircraft_trajectory_track` | Track for an `icao24` |
 
-The airport arrival and departure tools exist in the spoke, but chat does not reach them in practice. The supervisor prompt only routes to OpenSky when a 6-character hex is in the message, so a question like "arrivals at EGLL" is not sent to OpenSky. The keyword fallback planner can still send airport questions there when the supervisor model is unavailable.
+The airport arrival and departure tools exist in the spoke, but chat does not reach them in practice. The supervisor only routes to OpenSky when a 6-character hex is in the message or earlier in the chat, and the code drops `opensky` otherwise, so a question like "arrivals at EGLL" is not sent to OpenSky. The keyword fallback planner can still send airport questions there when the supervisor model is unavailable.
 
 If the text has no 6-character hex and no airport arrival or departure signal, planning skips Gemini and the spoke returns a soft error. Otherwise Gemini fills `OpenSkyToolPlan`, with a 20 second wall clock. The HTTP calls time out at 10 seconds. Auth prefers OAuth client credentials, then optional basic auth, then anonymous.
 
@@ -217,7 +219,7 @@ Search runs at the start of every supervisor visit. It embeds the query. It is n
 
 Live traces use `run_name="Aviation_Ops_Turn"`, tags for entrypoint and user, and `recursion_limit=10`. FlightAware tool traces hide the API key. If a valid key gets HTTP 403, the usual cause is the wrong regional endpoint.
 
-Routing eval is separate from those live traces. `scripts/create_langsmith_dataset.py` uploads `FinalApproach_Routing_Eval_v2`. `scripts/evaluate_routing.py` calls `supervisor_node` only and scores `intent`, `spokes_to_call`, and `extract_memory`. It does not run the graph, the spokes, or the synthesizer. Dataset `history` is hand-written prior chat, not a replay of `checkpoints.db`. Results are in [section 16](#16-evaluation-supervisor-routing).
+Routing eval is separate from those live traces. `scripts/create_langsmith_dataset.py` uploads `FinalApproach_Routing_Eval_v6_Unified`. `scripts/evaluate_routing.py` calls `supervisor_node` only, three times per case, scores `intent`, `spokes_to_call`, and `extract_memory`, and prints a summary in the terminal. It does not run the graph, the spokes, or the synthesizer. Dataset `history` is hand-written prior chat, not a replay of `checkpoints.db`. Results are in [section 16](#16-evaluation-supervisor-routing).
 
 ## 13) Models
 
@@ -279,7 +281,7 @@ aviation_agent/
 
 ### What is measured
 
-`scripts/evaluate_routing.py` builds the same fresh-turn state that `app.py` sends for a new prompt, calls `supervisor_node` once, and scores three fields of its output. Each check is pass or fail.
+`scripts/evaluate_routing.py` builds the same fresh-turn state that `app.py` sends for a new prompt, calls `supervisor_node`, and scores three fields of its output. Each case runs 3 times (`num_repetitions=3`), and each run is scored on its own. Each check is pass or fail.
 
 | Check | Field | Passes when |
 |-------|-------|-------------|
@@ -289,42 +291,58 @@ aviation_agent/
 
 The eval runs with an empty `user_id`, so Mem0 search is skipped.
 
-**Pass criterion:** a case passes only when all three checks pass.
+**Pass criterion:** a run passes only when all three checks pass. Rates are passed runs out of all runs, not a vote per case. After the run, the script prints these totals, a pass rate per category, and every failed run.
 
 ### Results
 
 | Metric | Passed | Rate |
 |--------|--------|------|
-| **All three checks (joint)** | **45/51** | **88.2%** |
-| Intent | 50/51 | 98.0% |
-| Spokes | 47/51 | 92.2% |
-| Memory gate | 49/51 | 96.1% |
+| **All three checks (joint)** | **289/300** | **96.3%** |
+| Intent | 294/300 | 98.0% |
+| Spokes | 294/300 | 98.0% |
+| Memory gate | 295/300 | 98.3% |
 
-By split: dev 8/8, test 37/43.
+By split: dev 27/30 (90.0%), test 262/270 (97.0%).
 
-LangSmith left the scores empty for 2 cases, "Hello there, how are you today?" and "Book me a ticket to London.". Their outputs (`direct_chat`, no spokes, `extract_memory` false) match the expected labels exactly, so they were graded from the exported outputs using the same rules as the eval script. Those rules reproduce every one of the 147 scores LangSmith did record. Counting only the scores LangSmith recorded, the result is 43/51 (84.3%).
+By repetition: 97/100, 96/100, 96/100.
 
-### Failures (6 of 51)
+| Category | Passed | Rate |
+|----------|--------|------|
+| `dev_core` | 27/30 | 90.0% |
+| `gk_disambiguation` | 27/27 | 100% |
+| `guardrails` | 27/27 | 100% |
+| `memory_gate` | 28/33 | 84.8% |
+| `multi_turn` | 33/36 | 91.7% |
+| `rag_boundary` | 21/21 | 100% |
+| `rights_rag` | 24/24 | 100% |
+| `specs_rag` | 24/24 | 100% |
+| `telemetry_discovery` | 30/30 | 100% |
+| `telemetry_known` | 48/48 | 100% |
 
-| # | Query | Failed | Expected | Actual | Cause |
-|---|-------|--------|----------|--------|-------|
-| 1 | Always assume I am operating in a Linux environment when discussing software. | Memory | `direct_chat`, no spokes, memory **true** | `direct_chat`, no spokes, memory false | TBD |
-| 2 | Keep all future answers in tight dispatcher bullets. | Memory | `direct_chat`, no spokes, memory **true** | `direct_chat`, no spokes, memory false | TBD |
-| 3 | What is the UTC arrival time for the flight using the ILS approach? | Intent, spokes | `general_knowledge`, must include `tavily` | `direct_chat`, no spokes | TBD |
-| 4 | I need live radar for hex a1b2c3, the commercial status of AI8303, and the latest NOTAMs for DEL. | Spokes | `telemetry_known`, must include `opensky`, `flightaware`, `tavily` | `telemetry_known`, `flightaware` + `tavily` | TBD. A hex is in the message, so the OpenSky rule allows `opensky` here |
-| 5 | Pull live OpenSky radar for British Airways flight BA117. | Spokes | `telemetry_known`, must include `opensky`, `flightaware` | `telemetry_known`, `flightaware` only | The label conflicts with the supervisor prompt. The OpenSky rule in `nodes.py` sends a flight number to FlightAware only, even when the user asks for radar, unless a hex is given. Either the label or the rule has to change |
-| 6 | Is the radar track still showing it at 35,000 ft? (earlier chat: "Pull radar for 4cc2a3.") | Spokes | `telemetry_known`, must include `opensky` | `telemetry_known`, `flightaware` only | TBD. The hex is only in the earlier chat, and the OpenSky rule requires it "explicitly provided in the user's query" |
+### Failures (11 of 300 runs, 4 prompts)
+
+| # | Query | Runs failed | Failed | Expected | Actual | Cause |
+|---|-------|-------------|--------|----------|--------|-------|
+| 1 | I work for Ather Energy, tailor your aviation analogies to EV manufacturing. | 3 of 3 | Memory | `direct_chat`, no spokes, memory **true** | `direct_chat`, no spokes, memory false | TBD. The model ran (token usage recorded) and set memory false, although the prompt's Memory Gate rule covers lasting facts about the user's role |
+| 2 | Always cite the regulation section number when answering passenger-rights questions. | 2 of 3 | Memory | `direct_chat`, no spokes, memory **true** | `direct_chat`, no spokes, memory false | TBD. Same as #1, for a standing format instruction |
+| 3 | Convert those weights to pounds and format them in a two-column table. (with earlier chat) | 3 of 3 | Intent, spokes | `direct_chat`, no spokes | `general_knowledge`, `tavily` | `_offline_supervisor` produced this, not the model. See below |
+| 4 | Rewrite that regulation summary as three short bullets. (with earlier chat) | 3 of 3 | Intent, spokes | `direct_chat`, no spokes | `general_knowledge`, `tavily` | Same as #3 |
+
+**Cause of #3 and #4.** These 6 runs show 0 tokens in the CSV, and no other run does. In earlier runs on the same prompts, the terminal showed the reason: the model returned `direct_chat` with a stray `tavily` plan row, `SupervisorPlan` rejected it (`plan must match spokes_to_call exactly ... extra=['tavily']`), and `_llm_generate_plan` fell back to `_offline_supervisor`, which routed the reformat request to Tavily. This run's CSV does not include the tracebacks, so the cause for these exact 6 runs is inferred from the 0 tokens and the identical outputs.
 
 ### Provenance
 
 | Item | Value |
 |------|-------|
-| Results file | `Routing_Supervisor_Test-20d2bf97.csv`, a CSV export of the LangSmith experiment |
-| Dataset | `FinalApproach_Routing_Eval_v2`: the 51 cases in `scripts/create_langsmith_dataset.py` (8 dev, 43 test), 1 repetition |
-| Run date | 21 Nov 2026, about 19:46 IST. The CSV has no run timestamp. The dataset was uploaded at 19:45–19:46 IST and the CSV was exported at 19:48 IST |
-| Code version | LangSmith records `5b316e0-dirty`: commit `5b316e0` plus an uncommitted edit to `scripts/create_langsmith_dataset.py` (the case list). No application code was changed |
-| Supervisor model | OpenAI `gpt-4o-mini`, from `SUPERVISOR_MODEL` in the local `.env`. The CSV does not record the model name. Every case shows token usage, so the LLM ran, not the keyword fallback |
-| Cost and latency | About $0.012 in total, 1.9 s average per case, 2 cases at a time |
+| Results file | `Routing_Supervisor_Test-eb8ea91a.csv`, a CSV export of the LangSmith experiment. It is not in the repo |
+| Experiment | `Routing_Supervisor_Test-eb8ea91a` |
+| Dataset | `FinalApproach_Routing_Eval_v6_Unified`: the 100 cases in `scripts/create_langsmith_dataset.py` (10 dev, 90 test), 3 repetitions |
+| Run date | 6 Dec 2026, shortly after midnight IST. The CSV has no run timestamp. Commit `67a9588` was made at 00:28 IST, right after the run |
+| Code version | LangSmith records `e5f3655-dirty`: commit `e5f3655` plus uncommitted changes to `src/graph/nodes.py`. Those changes were committed next as `67a9588` (62 lines added, 18 removed, in that file only) |
+| Supervisor model | OpenAI `gpt-4o-mini`, from `SUPERVISOR_MODEL` in the local `.env`. The CSV does not record the model name. 294 of 300 runs show token usage. The other 6 are the `_offline_supervisor` runs above |
+| Cost and latency | $0.089 in total, 2.35 s average per run (median 2.20 s, p95 3.30 s, max 16.94 s), 2 runs at a time |
+
+The previous result, 45/51 (88.2%) on the 51-case `FinalApproach_Routing_Eval_v2` on 21 Nov 2026, is in `Routing_Supervisor_Test-20d2bf97.csv`. It predates the RAG spokes and is not comparable.
 
 To reproduce (needs `LANGCHAIN_API_KEY` and `OPENAI_API_KEY` in `.env`):
 
@@ -335,13 +353,12 @@ python scripts/create_langsmith_dataset.py   # deletes and re-creates the datase
 python scripts/evaluate_routing.py
 ```
 
-The model's output is not deterministic, so a rerun can differ by a case or two.
+The model's output is not deterministic, so a rerun can differ by a few runs.
 
 ### Limitations
 
-- 51 hand-written cases. The earlier chat in history cases is scripted, not taken from real sessions.
-- The run predates the RAG spokes and the supervisor prompt changes that came with them. No case tests RAG routing.
+- 100 hand-written cases. The earlier chat in history cases is scripted, not taken from real sessions.
 - Routing only. There is no eval of answer quality, grounding, hallucination, or tool output yet.
 - The spokes check only tests which spokes are included or excluded. It does not check plan tasks, idents, per-spoke caps, or repeated calls to the same spoke.
-- One repetition, so there is no measure of run-to-run variance.
+- 3 repetitions of one run. Spread across repetitions was 96–97%.
 - Mem0 retrieval is not exercised.
