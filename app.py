@@ -60,6 +60,15 @@ from src.db.auth_db import (  # noqa: E402
     register_or_get_user,
     user_owns_thread,
 )
+from src.db.token_limiter import (  # noqa: E402
+    REASON_DISABLED,
+    REASON_FAIL_OPEN,
+    REASON_GLOBAL_LIMIT,
+    REASON_USER_LIMIT,
+    BudgetStatus,
+    check_budget,
+    record_usage,
+)
 from src.graph.nodes import synthesizer_node  # noqa: E402
 from src.graph.workflow import app_graph  # noqa: E402
 from src.ui.metro_progress import (  # noqa: E402
@@ -71,6 +80,7 @@ from src.ui.metro_progress import (  # noqa: E402
     render_agent_steps_panel,
     render_progress,
 )
+from src.token_usage import TurnUsage, start_turn_usage, stop_turn_usage  # noqa: E402
 
 
 def _thread_config(
@@ -233,6 +243,33 @@ def _agent_steps_for_assistant_index(
     return None
 
 
+def _budget_block_message(status: BudgetStatus) -> str:
+    """Polite text shown instead of running the graph when a turn is blocked."""
+    reset = f"{status.reset_utc:%H:%M} UTC"
+    if status.reason == REASON_USER_LIMIT:
+        return (
+            f"You have used today's demo allowance of {status.limit:,} tokens. "
+            f"It resets at {reset} (midnight UTC). Thanks for trying FinalApproach!"
+        )
+    if status.reason == REASON_GLOBAL_LIMIT:
+        return (
+            "FinalApproach has reached its total daily usage cap for all visitors. "
+            f"It resets at {reset} (midnight UTC). Please come back then."
+        )
+    return (
+        "Usage limits can't be checked right now, so new questions are paused. "
+        "Please try again in a few minutes."
+    )
+
+
+def _record_turn_usage(user_id: str, turn: TurnUsage) -> None:
+    """Write one turn's token total to the Redis limiter. Never raises."""
+    try:
+        record_usage(user_id, turn.prompt_tokens, turn.completion_tokens)
+    except Exception:  # noqa: BLE001
+        pass
+
+
 # ---------------------------------------------------------------------------
 # One-time setup (runs on every Streamlit script rerun, but DB init is cheap)
 # ---------------------------------------------------------------------------
@@ -324,6 +361,23 @@ with st.sidebar:
         st.logout()
 
     st.button("Log out", on_click=_handle_logout)
+
+    # Daily token meter (Redis limiter, src/db/token_limiter.py).
+    _sidebar_budget = check_budget(current_user_id)
+    if _sidebar_budget.reason == REASON_DISABLED:
+        st.caption("Token limit off (no REDIS_URL)")
+    elif _sidebar_budget.reason == REASON_FAIL_OPEN or (
+        not _sidebar_budget.allowed
+        and _sidebar_budget.reason not in {REASON_USER_LIMIT, REASON_GLOBAL_LIMIT}
+    ):
+        st.caption("Token meter unavailable")
+    else:
+        _limit = max(1, _sidebar_budget.limit)
+        st.progress(
+            min(1.0, _sidebar_budget.used / _limit),
+            text=f"{_sidebar_budget.used:,} / {_sidebar_budget.limit:,} tokens today",
+        )
+        st.caption(f"Resets {_sidebar_budget.reset_utc:%H:%M} UTC")
 
     st.markdown("---")
     st.markdown("### Chats")
@@ -515,6 +569,16 @@ if st.session_state.get(_settle_key):
     )
 
 if prompt:
+    # Daily token budget, checked before any graph call (fresh turn or resume).
+    # Blocked: no thread row, no graph call, just a polite message.
+    _turn_budget = check_budget(current_user_id)
+    if not _turn_budget.allowed:
+        with st.chat_message("user"):
+            st.markdown(prompt)
+        with st.chat_message("assistant"):
+            st.info(_budget_block_message(_turn_budget))
+        st.stop()
+
     # Persist draft → auth DB only when the user actually sends a message.
     if thread_is_draft or not user_owns_thread(current_user_id, active_thread_id):
         title = " ".join(prompt.strip().split())
@@ -586,6 +650,9 @@ if prompt:
                 status_box.write(progress.status_log[logged_steps[0]])
                 logged_steps[0] += 1
 
+        # Count every LLM token from here until the finally below, which also
+        # runs on st.rerun() and on the recursion fallback.
+        turn_usage, usage_tokens = start_turn_usage()
         try:
             with st.status(
                 "Orchestrating Flight Intelligence Pipeline...",
@@ -755,3 +822,6 @@ if prompt:
 
         except Exception as exc:  # noqa: BLE001
             placeholder.error(f"Graph execution failed: {exc}")
+        finally:
+            stop_turn_usage(usage_tokens)
+            _record_turn_usage(current_user_id, turn_usage)

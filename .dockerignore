@@ -1,0 +1,36 @@
+# Secrets and local data: never in the image.
+.env
+.env.*
+!.env.example
+.streamlit/secrets.toml
+client_secret_*.json
+*.db
+*.db-*
+mem0_store/
+data/
+Routing_Supervisor_Test-*.csv
+*.csv
+*.xlsx
+
+# Local tooling and non-runtime files.
+.git/
+.venv/
+__pycache__/
+**/__pycache__/
+*.pyc
+.pytest_cache/
+.pycache/
+.DS_Store
+archive/
+tests/
+docs/
+*.pdf
+*.textClipping
+notes.md
+CLAUDE.md
+ui_preview.html
+test_apis.py
+Dockerfile
+.dockerignore
+railway.toml
+DEPLOY_HANDOFF.md

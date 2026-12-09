@@ -12,12 +12,12 @@ a partial update (usually new messages + next_worker / final_report).
 
 from __future__ import annotations
 
+import contextvars
 import json
 import logging
 import os
 import re
 import time
-from pathlib import Path
 from typing import Any, Literal
 
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
@@ -39,6 +39,8 @@ from src.graph.models import (
     get_supervisor_llm,
 )
 from src.mcp_servers.opensky_mcp import OPENSKY_TOOLS, invoke_opensky_tool
+from src.paths import mem0_vector_path
+from src.token_usage import record_mem0_add_usage
 from src.tools.live_ops import (
     flightaware_live_status,
     tavily_aviation_web_search,
@@ -73,7 +75,8 @@ _memory_init_attempted = False
 
 # Durable home for Mem0's vector store, next to checkpoints.db and auth_sessions.db.
 # Without an explicit path Mem0 falls back to /tmp/qdrant, which macOS wipes on reboot.
-_MEM0_DEFAULT_PATH = Path(__file__).resolve().parents[2] / "mem0_store"
+# Project folder locally; under DATA_DIR when that is set (see src/paths.py).
+_MEM0_DEFAULT_PATH = mem0_vector_path()
 
 
 def _get_memory() -> Any | None:
@@ -184,6 +187,8 @@ def _add_user_memory(interaction: list[dict[str, str]], user_id: str) -> None:
         return
     try:
         memory.add(interaction, user_id=user_id)
+        # Mem0 calls OpenAI itself and returns no usage: count an estimate.
+        record_mem0_add_usage(interaction)
     except Exception:  # noqa: BLE001
         logger.exception(
             "Mem0 add failed for user_id=%s; graph response still returned.",
@@ -1296,7 +1301,11 @@ def _plan_opensky_tool(user_text: str) -> tuple[OpenSkyToolPlan, str]:
                 )
 
             with ThreadPoolExecutor(max_workers=1) as pool:
-                plan = pool.submit(_invoke).result(timeout=_OPENSKY_PLAN_LLM_TIMEOUT_SEC)
+                # copy_context() so the token counter (src/token_usage.py)
+                # still sees this call from the pool thread.
+                plan = pool.submit(contextvars.copy_context().run, _invoke).result(
+                    timeout=_OPENSKY_PLAN_LLM_TIMEOUT_SEC
+                )
             if isinstance(plan, dict):
                 plan = OpenSkyToolPlan.model_validate(plan)
             if plan.tool not in OPENSKY_TOOLS:

@@ -13,7 +13,6 @@ Path 3b (direct_chat): synthesizer. No tools.
 from __future__ import annotations
 
 import sqlite3
-from pathlib import Path
 
 from langgraph.checkpoint.sqlite import SqliteSaver
 from langgraph.graph import END, StateGraph
@@ -29,10 +28,10 @@ from src.graph.nodes import (
 )
 from src.graph.rag_nodes import rights_rag_node, specs_rag_node
 from src.graph.state import VALID_FANOUT_SPOKES, AgentState
+from src.paths import checkpoint_db_path
 
-# Project root: src/graph/workflow.py -> src -> aviation_agent/
-_PROJECT_ROOT = Path(__file__).resolve().parents[2]
-CHECKPOINT_DB_PATH = _PROJECT_ROOT / "checkpoints.db"
+# Project folder locally; under DATA_DIR when that is set (see src/paths.py).
+CHECKPOINT_DB_PATH = checkpoint_db_path()
 
 
 def _route_after_supervisor(state: AgentState):

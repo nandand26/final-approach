@@ -12,3 +12,6 @@ docs/KT.md
 docs/STUDY_GUIDE.md
 mem0_store/
 data/
+Routing_Supervisor_Test-*.csv
+.streamlit/secrets.toml.tmp.*
+.pytest_cache/

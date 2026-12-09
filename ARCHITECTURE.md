@@ -22,6 +22,7 @@ A logged-in user asks something like “What’s the status of BA117?” or “L
 14. [Code map](#14-code-map)
 15. [Limits](#15-limits)
 16. [Evaluation: supervisor routing](#16-evaluation-supervisor-routing)
+17. [Token budget and deployment](#17-token-budget-and-deployment)
 
 ## 1) Domain split
 
@@ -101,6 +102,8 @@ Streamlit is the UI process. It imports the compiled graph. There is no separate
 | `src/graph/rag_nodes.py` | The two RAG spokes |
 | `src/tools/live_ops.py` | FlightAware, Tavily, NOAA |
 | `src/tools/rag_search.py` | Document search for the RAG spokes |
+| `src/db/token_limiter.py` | Daily token budget in Redis, see [section 17](#17-token-budget-and-deployment) |
+| `src/token_usage.py` | Counts each turn's OpenAI and Gemini tokens |
 
 Chat text is not stored in Streamlit session as the source of truth. Each paint reads `app_graph.get_state` for that `thread_id`. A new prompt sends only the new `HumanMessage`. Older turns are already in the checkpoint and the message reducer appends them. The prompt also clears turn scratch: `turn_notes=[]`, empty `plan`, `extract_memory=False`.
 
@@ -209,7 +212,7 @@ Two stores, two keys.
 
 Search runs at the start of every supervisor visit. It embeds the query. It is not an LLM search. The helper keeps at most 3 facts. Add runs at the synthesizer only when the Memory Gate is open. Mem0 is imported lazily inside `nodes.py` so a missing install does not break boot. Search and add failures are swallowed and the turn still finishes.
 
-**Storage.** `_get_memory` sets Mem0's vector store to local Qdrant at `MEM0_VECTOR_PATH`, or `aviation_agent/mem0_store/` when that variable is empty. Before this was set, Mem0 used its default `/tmp/qdrant`, which macOS clears on reboot, so saved preferences were lost. Mem0 also writes a history log to `~/.mem0/history.db`. That log is not what search reads. `mem0_store/` is gitignored.
+**Storage.** `_get_memory` sets Mem0's vector store to local Qdrant at `MEM0_VECTOR_PATH`, or `mem0_store/` under `DATA_DIR` (the project folder when `DATA_DIR` is unset) when that variable is empty. Before this was set, Mem0 used its default `/tmp/qdrant`, which macOS clears on reboot, so saved preferences were lost. Mem0 also writes a history log to `~/.mem0/history.db`. That log is not what search reads. `mem0_store/` is gitignored.
 
 - Local Qdrant loads the whole collection into memory when it opens and checks every stored vector on each search. That is fine for one user's preferences. A server vector store, such as Qdrant server or pgvector, is the step up.
 - Local Qdrant locks the folder. Only one process can use it. Several browser tabs on one Streamlit app are fine. A second `streamlit run` on the same folder fails to open Mem0 and, because Mem0 errors are swallowed, runs without memory.
@@ -242,12 +245,19 @@ aviation_agent/
 ├── app.py
 ├── README.md
 ├── ARCHITECTURE.md
+├── Dockerfile
+├── railway.toml
 ├── scripts/
 │   ├── create_langsmith_dataset.py
+│   ├── entrypoint.sh
 │   ├── evaluate_routing.py
 │   └── ingest_docs.py
+├── tests/
 └── src/
+    ├── paths.py
+    ├── token_usage.py
     ├── db/auth_db.py
+    ├── db/token_limiter.py
     ├── graph/
     │   ├── models.py
     │   ├── state.py
@@ -266,7 +276,8 @@ aviation_agent/
 
 ## 15) Limits
 
-- Checkpoints, auth, and Mem0 are local demo stores.
+- Checkpoints, auth, and Mem0 are local demo stores. A deploy is one process with one volume.
+- The token budget can be passed by one turn, and Mem0 add is counted by estimate.
 - OpenSky cannot list every flight on a city pair, and it cannot turn a tail into a hex.
 - Discovery does not auto-call FlightAware with a candidate it found.
 - NOAA text is a nearby METAR, not a proven cause of the delay.
@@ -362,3 +373,52 @@ The model's output is not deterministic, so a rerun can differ by a few runs.
 - The spokes check only tests which spokes are included or excluded. It does not check plan tasks, idents, per-spoke caps, or repeated calls to the same spoke.
 - 3 repetitions of one run. Spread across repetitions was 96–97%.
 - Mem0 retrieval is not exercised.
+
+## 17) Token budget and deployment
+
+### Token budget
+
+`src/db/token_limiter.py` keeps two Redis counters per UTC day, each with a 48 hour TTL:
+
+| Key | Counts |
+|-----|--------|
+| `fa:tokens:user:{user_id}:{YYYY-MM-DD}` | One Google `user_id` |
+| `fa:tokens:global:{YYYY-MM-DD}` | Every user together (circuit breaker) |
+
+`check_budget(user_id)` returns `(allowed, used, limit, remaining, reset_utc, reason)`. `app.py` calls it at the top of `if prompt:`, before the thread row is written and before either `graph_input` or `Command(resume=...)` is sent. A blocked turn shows a message with the UTC reset time and calls `st.stop()`. The graph does not run. `record_usage(user_id, prompt_tokens, completion_tokens)` adds the turn's total to both counters in one `MULTI/EXEC`.
+
+The check runs before a turn and the count after it, so one turn can take a user past the limit. The next turn is then blocked. Two tabs sending at the same moment can both pass the check.
+
+| Setting | Default | Meaning |
+|---------|---------|---------|
+| `REDIS_URL` | unset | Unset: limiter off, warning logged (local dev) |
+| `USER_DAILY_TOKEN_LIMIT` | `50000` | Per user per UTC day |
+| `GLOBAL_DAILY_TOKEN_LIMIT` | `1000000` | All users per UTC day. `0` blocks every turn |
+| `RATE_LIMIT_FAIL_MODE` | `closed` | `closed`: a Redis error blocks the turn. `open`: allows it |
+| `RATE_LIMIT_REQUIRE_REDIS` | `false` (`true` in the Dockerfile) | `true`: a missing `REDIS_URL` blocks every turn instead of turning the limiter off |
+
+### Counting a turn
+
+`src/token_usage.py` holds one `TurnUsage` per turn in a `ContextVar`. `app.py` sets it just before the `try` that streams the graph and records it in that `try`'s `finally`. The `finally` also runs on `st.rerun()`, on the clarification pause, and on the recursion fallback, so partial turns are counted.
+
+| Call | How it is counted |
+|------|-------------------|
+| Supervisor (OpenAI), OpenSky planner, candidate extraction, synthesizer (Gemini via LangChain) | `UsageCallbackHandler`, attached with LangChain's `register_configure_hook`. Reads `usage_metadata` (Gemini `output_tokens` include thinking tokens), then `llm_output["token_usage"]` |
+| `rights_rag`, `specs_rag` (google-genai) | `record_genai_usage` in `rag_search.py`: `prompt_token_count + tool_use_prompt_token_count` in, `candidates_token_count + thoughts_token_count` out |
+| Mem0 add (OpenAI inside Mem0) | Estimate: Mem0's `ADDITIVE_EXTRACTION_PROMPT` plus the turn text in, the turn text out |
+
+When a provider returns no counts, the call is counted as `max(1, len(text) // 4)` for its input and output, and a warning is logged. Mem0 search embeddings are not counted.
+
+LangGraph copies the context into its worker threads, so parallel spokes report to the same `TurnUsage`. The OpenSky planner's own timeout pool does not, so `nodes.py` submits it with `contextvars.copy_context().run`. That and the Mem0 estimate are the only token hooks in `nodes.py`. Routing, prompts, and the clarification pause are unchanged.
+
+### Deployment
+
+One Streamlit process, one replica, one volume. Local Qdrant locks `mem0_store/`, and `checkpoints.db` and `auth_sessions.db` are local SQLite files, so a second replica would run without Mem0 and with a different chat store.
+
+| Piece | Role |
+|-------|------|
+| `src/paths.py` | `DATA_DIR` (unset: the project folder) holds `checkpoints.db`, `auth_sessions.db`, and `mem0_store/`. `MEM0_VECTOR_PATH` still wins for Mem0 |
+| `src/tools/rag_search.py` | `RIGHTS_RAG_STORE_ID` / `SPECS_RAG_STORE_ID` win over `data/vectorstore/file_search_stores.json`, which is gitignored |
+| `scripts/entrypoint.sh` | Writes the default `[auth]` block that `st.login()` reads from `APP_BASE_URL`, `AUTH_COOKIE_SECRET`, `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, and optional `GOOGLE_SERVER_METADATA_URL`. `redirect_uri` is `${APP_BASE_URL}/oauth2callback`. With none of them set it keeps an existing file. With only some set it exits with an error. Then it starts Streamlit on `0.0.0.0:${PORT:-8501}`, headless |
+| `Dockerfile` | `python:3.11-slim`. Sets `DATA_DIR=/data`, `MEM0_DIR=/data/.mem0`, `RATE_LIMIT_REQUIRE_REDIS=true`. Runs as root, so a Railway volume is writable |
+| `railway.toml` | Dockerfile build, healthcheck `/_stcore/health`. Railway allows one replica for a service with a volume and does not overlap deploys, so a redeploy has a short downtime |

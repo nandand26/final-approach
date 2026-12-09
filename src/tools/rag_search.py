@@ -16,10 +16,15 @@ import json
 import os
 from typing import Any
 
+from src.token_usage import record_genai_usage
 from src.rag import config
 
 # Written by scripts/ingest_docs.py --upload: {"rights": "fileSearchStores/...", ...}
 STORE_FILE = config.VECTORSTORE / "file_search_stores.json"
+
+# data/ is gitignored, so a container has no STORE_FILE. These env vars give the
+# store ids instead. When set they win over the file; locally they are unset.
+STORE_ID_ENV = {"rights": "RIGHTS_RAG_STORE_ID", "specs": "SPECS_RAG_STORE_ID"}
 
 # Longest wait for one search, in milliseconds (30_000 = 30 seconds).
 # A user is waiting in the chat, so it is much shorter than the script's 2 minutes.
@@ -58,8 +63,12 @@ _EXTRA_INSTRUCTION = {
 def _store_name(corpus: str) -> str:
     """The saved File Search store id for one corpus ("rights" or "specs").
 
+    RIGHTS_RAG_STORE_ID / SPECS_RAG_STORE_ID first, then STORE_FILE.
     Example: "rights" -> "fileSearchStores/finalapproachrights-..."
     """
+    override = (os.getenv(STORE_ID_ENV.get(corpus, "")) or "").strip()
+    if override:
+        return override
     # No file yet means no stores: use {} so the clear error below is raised.
     stores = json.loads(STORE_FILE.read_text(encoding="utf-8")) if STORE_FILE.exists() else {}
     if corpus not in stores:
@@ -120,12 +129,13 @@ def _search(corpus: str, query: str) -> dict[str, Any]:
     model = (os.getenv("SPOKE_MODEL") or "gemini-2.5-flash").strip()
 
     # 2. Ask Gemini. The client reads GOOGLE_API_KEY from the environment by itself.
+    system_instruction = _BASE_INSTRUCTION + _EXTRA_INSTRUCTION[corpus]
     client = genai.Client(http_options=types.HttpOptions(timeout=REQUEST_TIMEOUT_MS))
     response = client.models.generate_content(
         model=model,
         contents=query,
         config=types.GenerateContentConfig(
-            system_instruction=_BASE_INSTRUCTION + _EXTRA_INSTRUCTION[corpus],
+            system_instruction=system_instruction,
             temperature=0,  # least random: we want facts, not variety
             tools=[
                 types.Tool(
@@ -137,6 +147,8 @@ def _search(corpus: str, query: str) -> dict[str, Any]:
             ],
         ),
     )
+    # Add this call's tokens to the turn's total (src/token_usage.py).
+    record_genai_usage(f"{corpus}_rag", response, prompt_text=system_instruction + query)
 
     # 3. Read the answer, and the "grounding": the record of which text Gemini retrieved.
     answer = (response.text or "").strip()

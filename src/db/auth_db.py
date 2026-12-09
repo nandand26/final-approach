@@ -18,12 +18,12 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-# Resolve project root from src/db/auth_db.py -> src -> project root.
-PROJECT_ROOT = Path(__file__).resolve().parents[2]
+from src.paths import auth_db_path
 
 # Dedicated SQLite file for auth/thread ownership metadata.
 # Keeping this separate from flight-history DB avoids schema coupling.
-AUTH_DB_PATH = PROJECT_ROOT / "auth_sessions.db"
+# Project folder locally; under DATA_DIR when that is set (see src/paths.py).
+AUTH_DB_PATH = auth_db_path()
 
 
 def _now_utc_iso() -> str:
