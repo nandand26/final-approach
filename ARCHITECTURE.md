@@ -245,7 +245,6 @@ aviation_agent/
 ├── app.py
 ├── README.md
 ├── ARCHITECTURE.md
-├── DEPLOY_HANDOFF.md
 ├── Dockerfile
 ├── .dockerignore
 ├── railway.toml

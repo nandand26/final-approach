@@ -2,6 +2,8 @@
 
 FinalApproach is a chat assistant for live aviation questions. You ask about a flight, a radar track, or a route, and it pulls the right live source, then writes one answer.
 
+**Live demo:** https://final-approach-production-09392c8f.up.railway.app/ (Google sign-in required; 50k daily token cap per user)
+
 For the routing design, state, and node flow, see [ARCHITECTURE.md](ARCHITECTURE.md).
 
 It is a portfolio demo: real APIs, real Google login, local SQLite chat history. It is not a production operations platform.
