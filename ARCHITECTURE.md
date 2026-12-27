@@ -181,7 +181,9 @@ Implementation: `src/mcp_servers/opensky_mcp.py`, planning in `nodes.py`.
 
 The airport arrival and departure tools exist in the spoke, but chat does not reach them in practice. The supervisor only routes to OpenSky when a 6-character hex is in the message or earlier in the chat, and the code drops `opensky` otherwise, so a question like "arrivals at EGLL" is not sent to OpenSky. The keyword fallback planner can still send airport questions there when the supervisor model is unavailable.
 
-If the text has no 6-character hex and no airport arrival or departure signal, planning skips Gemini and the spoke returns a soft error. Otherwise Gemini fills `OpenSkyToolPlan`, with a 20 second wall clock. The HTTP calls time out at 10 seconds. Auth prefers OAuth client credentials, then optional basic auth, then anonymous.
+If the text has no 6-character hex and no airport arrival or departure signal, planning skips Gemini and the spoke returns a soft error. Otherwise Gemini fills `OpenSkyToolPlan`. After 20 seconds the spoke switches to a keyword plan, but the Gemini call itself is not cancelled, so the spoke still waits for it to return. Every OpenSky HTTP call, the token request included, uses a 3 second connect timeout and a 10 second read timeout, with no retries. A connect timeout or connection error returns an error note with `reason: "unreachable"` and logs a warning; a read timeout returns `reason: "read_timeout"`. Auth prefers OAuth client credentials, then optional basic auth, then anonymous. If the token request fails, the call fails; it does not fall back to basic or anonymous.
+
+OpenSky does not accept connections from Railway's network (tested from the Amsterdam and Singapore regions on 27 Dec 2026), so on the hosted demo every OpenSky call returns `unreachable` after about 3 seconds. Run locally, OpenSky works.
 
 `/states/all` returns positional lists. The MCP layer maps them to named fields.
 

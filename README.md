@@ -87,6 +87,7 @@ Plus the API keys from `.env`.
 - A tail number does not become an OpenSky hex. OpenSky needs the hex, or it says it cannot look the aircraft up.
 - Discovery will not pick a flight for you. You reply with the ident.
 - A flight number alone does not call OpenSky.
+- Live OpenSky radar does not work on the hosted demo: OpenSky does not accept connections from Railway's servers. It works when you run the app locally.
 
 ## Routing checks
 

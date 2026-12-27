@@ -35,6 +35,14 @@ OPENSKY_TOKEN_URL = (
 # Refresh a bit early so we never send an almost-expired Bearer token
 _TOKEN_REFRESH_MARGIN_SEC = 30
 
+# (connect, read) timeouts in seconds for every OpenSky call, token and data.
+# Connect is short: a server whose network OpenSky blocks (it drops connections
+# from Railway, for example) should fail in seconds, not keep the user waiting.
+# Read stays 10 s, because a connected OpenSky can still be slow to answer.
+OPENSKY_CONNECT_TIMEOUT_SEC = 3.0
+OPENSKY_READ_TIMEOUT_SEC = 10.0
+_OPENSKY_TIMEOUT = (OPENSKY_CONNECT_TIMEOUT_SEC, OPENSKY_READ_TIMEOUT_SEC)
+
 # Create MCP server instance (name visible to MCP clients)
 mcp = FastMCP("OpenSky-Physical-Airspace")
 
@@ -85,6 +93,31 @@ def _error_json(message: str, **extra: Any) -> str:
     return json.dumps(payload, default=str)
 
 
+def _network_error_json(tool: str, exc: Exception) -> str:
+    """Error note for a timeout or connection failure, logged as a warning.
+
+    Covers the token call and the data call. A read timeout means OpenSky
+    answered the connection but was slow. Anything else (connect timeout,
+    refused, DNS) means this server could not reach OpenSky at all, which
+    retrying a moment later will not fix.
+    """
+    if isinstance(exc, requests.ReadTimeout):
+        reason = "read_timeout"
+        message = (
+            "OpenSky accepted the connection but sent no reply within "
+            f"{OPENSKY_READ_TIMEOUT_SEC:.0f} s. It may be overloaded."
+        )
+    else:
+        reason = "unreachable"
+        message = (
+            "OpenSky could not be reached from this server (no connection within "
+            f"{OPENSKY_CONNECT_TIMEOUT_SEC:.0f} s). Live ADS-B data is unavailable "
+            "from this server, and retrying soon is unlikely to help."
+        )
+    logger.warning("%s: OpenSky %s (%s): %s", tool, reason, type(exc).__name__, exc)
+    return _error_json(message, tool=tool, reason=reason)
+
+
 def _ok_json(data: Any, **meta: Any) -> str:
     payload = {"ok": True, "data": data, **meta}
     return json.dumps(payload, default=str)
@@ -122,7 +155,7 @@ def _get_oauth_bearer() -> str | None:
             "client_id": client_id,
             "client_secret": client_secret,
         },
-        timeout=10.0,
+        timeout=_OPENSKY_TIMEOUT,
     )
     response.raise_for_status()
     data = response.json()
@@ -145,7 +178,12 @@ def _opensky_basic_auth() -> tuple[str, str] | None:
     return None
 
 
-def _opensky_get(path: str, params: dict[str, Any] | None = None, *, timeout: float = 10.0) -> Any:
+def _opensky_get(
+    path: str,
+    params: dict[str, Any] | None = None,
+    *,
+    timeout: tuple[float, float] = _OPENSKY_TIMEOUT,
+) -> Any:
     """GET OpenSky REST endpoint; raises requests errors for the caller to catch.
 
     Auth preference:
@@ -267,8 +305,8 @@ def get_live_aircraft_telemetry(icao24: str | None = None, bbox: Any = None) -> 
             tool="get_live_aircraft_telemetry",
             icao24=hex_id,
         )
-    except requests.Timeout:
-        return _error_json("OpenSky get_states timed out.", tool="get_live_aircraft_telemetry")
+    except (requests.Timeout, requests.ConnectionError) as exc:
+        return _network_error_json("get_live_aircraft_telemetry", exc)
     except Exception as exc:  # noqa: BLE001
         logger.exception("get_live_aircraft_telemetry failed")
         return _error_json(str(exc), tool="get_live_aircraft_telemetry")
@@ -305,8 +343,8 @@ def get_airport_arrivals(
             begin=begin_e,
             end=end_e,
         )
-    except requests.Timeout:
-        return _error_json("OpenSky arrivals timed out.", tool="get_airport_arrivals")
+    except (requests.Timeout, requests.ConnectionError) as exc:
+        return _network_error_json("get_airport_arrivals", exc)
     except Exception as exc:  # noqa: BLE001
         logger.exception("get_airport_arrivals failed")
         return _error_json(str(exc), tool="get_airport_arrivals")
@@ -343,8 +381,8 @@ def get_airport_departures(
             begin=begin_e,
             end=end_e,
         )
-    except requests.Timeout:
-        return _error_json("OpenSky departures timed out.", tool="get_airport_departures")
+    except (requests.Timeout, requests.ConnectionError) as exc:
+        return _network_error_json("get_airport_departures", exc)
     except Exception as exc:  # noqa: BLE001
         logger.exception("get_airport_departures failed")
         return _error_json(str(exc), tool="get_airport_departures")
@@ -381,8 +419,8 @@ def get_aircraft_flight_history(
             begin=begin_e,
             end=end_e,
         )
-    except requests.Timeout:
-        return _error_json("OpenSky aircraft history timed out.", tool="get_aircraft_flight_history")
+    except (requests.Timeout, requests.ConnectionError) as exc:
+        return _network_error_json("get_aircraft_flight_history", exc)
     except Exception as exc:  # noqa: BLE001
         logger.exception("get_aircraft_flight_history failed")
         return _error_json(str(exc), tool="get_aircraft_flight_history")
@@ -401,8 +439,8 @@ def get_aircraft_trajectory_track(icao24: str | None = None, t: Any = 0) -> str:
         t_epoch = _to_epoch(t, default=0) or 0
         raw = _opensky_get("/tracks/all", {"icao24": hex_id, "time": t_epoch})
         return _ok_json(raw or {}, tool="get_aircraft_trajectory_track", icao24=hex_id, t=t_epoch)
-    except requests.Timeout:
-        return _error_json("OpenSky track timed out.", tool="get_aircraft_trajectory_track")
+    except (requests.Timeout, requests.ConnectionError) as exc:
+        return _network_error_json("get_aircraft_trajectory_track", exc)
     except Exception as exc:  # noqa: BLE001
         logger.exception("get_aircraft_trajectory_track failed")
         return _error_json(str(exc), tool="get_aircraft_trajectory_track")
