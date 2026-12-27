@@ -47,7 +47,7 @@ python -m pytest
 
 ## Daily token limit
 
-Each signed-in user gets a daily LLM token budget, kept in Redis (`src/db/token_limiter.py`). Every OpenAI and Gemini call in a turn is counted: supervisor, OpenSky planner, candidate extraction, both RAG searches, synthesizer, and an estimate for Mem0 add. When a user is over budget, the app shows a message with the UTC reset time and does not run the graph. The sidebar shows `used / limit tokens today`.
+Each signed-in user gets a daily LLM token budget, kept in Redis (`src/db/token_limiter.py`). Every OpenAI and Gemini call in a turn is counted: supervisor, OpenSky planner, candidate extraction, both RAG searches, synthesizer, and an estimate for Mem0 add. When a user is over budget, the app shows a message with the UTC reset time and does not run the graph. If Redis cannot be reached, turns are paused with a short message instead (fail-closed by default). The sidebar shows `used / limit tokens today`.
 
 Without `REDIS_URL` (local dev) the limit is off and the app logs a warning. Details are in [ARCHITECTURE.md](ARCHITECTURE.md#17-token-budget-and-deployment).
 

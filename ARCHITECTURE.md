@@ -193,7 +193,7 @@ FlightAware tries the ident as given, then an IATA-to-ICAO airline rewrite (`AI8
 
 NOAA runs only after that format step, and only on the anomaly gate. One METAR request covers origin and destination. Before departure, origin is primary. En route or holding, destination is primary. A weather failure does not fail the flight note.
 
-Tavily runs only from the Tavily node. Without `TAVILY_API_KEY` it returns a not-connected note. The UI does not invent articles.
+Tavily runs only from the Tavily node. Without `TAVILY_API_KEY` it returns built-in mock articles (`mock_tavily`). If the call fails, it returns the error with the same mock attached (`tavily_error_fallback`). In both cases the station board shows "Web search not connected" and does not draw the mock articles, but they are still in the note, so the synthesizer can read them.
 
 ## 10) Metro board
 
@@ -212,7 +212,7 @@ Two stores, two keys.
 
 Search runs at the start of every supervisor visit. It embeds the query. It is not an LLM search. The helper keeps at most 3 facts. Add runs at the synthesizer only when the Memory Gate is open. Mem0 is imported lazily inside `nodes.py` so a missing install does not break boot. Search and add failures are swallowed and the turn still finishes.
 
-**Storage.** `_get_memory` sets Mem0's vector store to local Qdrant at `MEM0_VECTOR_PATH`, or `mem0_store/` under `DATA_DIR` (the project folder when `DATA_DIR` is unset) when that variable is empty. Before this was set, Mem0 used its default `/tmp/qdrant`, which macOS clears on reboot, so saved preferences were lost. Mem0 also writes a history log to `~/.mem0/history.db`. That log is not what search reads. `mem0_store/` is gitignored.
+**Storage.** `_get_memory` sets Mem0's vector store to local Qdrant at `MEM0_VECTOR_PATH`, or `mem0_store/` under `DATA_DIR` (the project folder when `DATA_DIR` is unset) when that variable is empty. Before this was set, Mem0 used its default `/tmp/qdrant`, which macOS clears on reboot, so saved preferences were lost. Mem0 also writes a history log to `history.db` in `MEM0_DIR`, which defaults to `~/.mem0`. The Dockerfile sets `MEM0_DIR=/data/.mem0`, so in the container the log is on the volume. That log is not what search reads. `mem0_store/` is gitignored.
 
 - Local Qdrant loads the whole collection into memory when it opens and checks every stored vector on each search. That is fine for one user's preferences. A server vector store, such as Qdrant server or pgvector, is the step up.
 - Local Qdrant locks the folder. Only one process can use it. Several browser tabs on one Streamlit app are fine. A second `streamlit run` on the same folder fails to open Mem0 and, because Mem0 errors are swallowed, runs without memory.
@@ -245,8 +245,11 @@ aviation_agent/
 ├── app.py
 ├── README.md
 ├── ARCHITECTURE.md
+├── DEPLOY_HANDOFF.md
 ├── Dockerfile
+├── .dockerignore
 ├── railway.toml
+├── pytest.ini               # pytest runs tests/ only
 ├── scripts/
 │   ├── create_langsmith_dataset.py
 │   ├── entrypoint.sh
@@ -385,7 +388,7 @@ The model's output is not deterministic, so a rerun can differ by a few runs.
 | `fa:tokens:user:{user_id}:{YYYY-MM-DD}` | One Google `user_id` |
 | `fa:tokens:global:{YYYY-MM-DD}` | Every user together (circuit breaker) |
 
-`check_budget(user_id)` returns `(allowed, used, limit, remaining, reset_utc, reason)`. `app.py` calls it at the top of `if prompt:`, before the thread row is written and before either `graph_input` or `Command(resume=...)` is sent. A blocked turn shows a message with the UTC reset time and calls `st.stop()`. The graph does not run. `record_usage(user_id, prompt_tokens, completion_tokens)` adds the turn's total to both counters in one `MULTI/EXEC`.
+`check_budget(user_id)` returns `(allowed, used, limit, remaining, reset_utc, reason)`. `app.py` calls it at the top of `if prompt:`, before the thread row is written and before either `graph_input` or `Command(resume=...)` is sent. A blocked turn shows a message and calls `st.stop()`. The graph does not run. Over the user or global limit, the message gives the UTC reset time. When Redis cannot be read (fail mode closed) or is required but not configured, it says limits can't be checked right now, with no reset time. `record_usage(user_id, prompt_tokens, completion_tokens)` adds the turn's total to both counters in one `MULTI/EXEC`.
 
 The check runs before a turn and the count after it, so one turn can take a user past the limit. The next turn is then blocked. Two tabs sending at the same moment can both pass the check.
 
@@ -419,6 +422,6 @@ One Streamlit process, one replica, one volume. Local Qdrant locks `mem0_store/`
 |-------|------|
 | `src/paths.py` | `DATA_DIR` (unset: the project folder) holds `checkpoints.db`, `auth_sessions.db`, and `mem0_store/`. `MEM0_VECTOR_PATH` still wins for Mem0 |
 | `src/tools/rag_search.py` | `RIGHTS_RAG_STORE_ID` / `SPECS_RAG_STORE_ID` win over `data/vectorstore/file_search_stores.json`, which is gitignored |
-| `scripts/entrypoint.sh` | Writes the default `[auth]` block that `st.login()` reads from `APP_BASE_URL`, `AUTH_COOKIE_SECRET`, `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, and optional `GOOGLE_SERVER_METADATA_URL`. `redirect_uri` is `${APP_BASE_URL}/oauth2callback`. With none of them set it keeps an existing file. With only some set it exits with an error. Then it starts Streamlit on `0.0.0.0:${PORT:-8501}`, headless |
+| `scripts/entrypoint.sh` | Writes the default `[auth]` block that `st.login()` reads from `APP_BASE_URL`, `AUTH_COOKIE_SECRET`, `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, and optional `GOOGLE_SERVER_METADATA_URL`. `redirect_uri` is `${APP_BASE_URL}/oauth2callback`. With none of them set it keeps an existing file. With only some set, or an `APP_BASE_URL` that does not start with `http://` or `https://`, it exits with an error. It logs a warning when `REDIS_URL` is unset. Then it starts Streamlit on `0.0.0.0:${PORT:-8501}`, headless |
 | `Dockerfile` | `python:3.11-slim`. Sets `DATA_DIR=/data`, `MEM0_DIR=/data/.mem0`, `RATE_LIMIT_REQUIRE_REDIS=true`. Runs as root, so a Railway volume is writable |
-| `railway.toml` | Dockerfile build, healthcheck `/_stcore/health`. Railway allows one replica for a service with a volume and does not overlap deploys, so a redeploy has a short downtime |
+| `railway.toml` | Dockerfile build, healthcheck `/_stcore/health` (300 s timeout), restart on failure up to 5 times. The volume is attached in the Railway dashboard, not in this file. Railway allows one replica for a service with a volume and does not overlap deploys, so a redeploy has a short downtime |
